@@ -94,6 +94,9 @@ class VaultStore:
         self.history_interval_seconds = history_interval_seconds
         self.history_retention_seconds = history_retention_seconds
         self._write_lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._mem_cache: dict[str, VaultRecord] = {}
+        self._mem_cache_max = 64
         self.init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -149,6 +152,26 @@ class VaultStore:
         if norm is None:
             return None
         with self._connect() as conn:
+            meta_row = conn.execute(
+                "SELECT fetched_at, last_error FROM vault_latest WHERE vault_address = ?",
+                (norm,),
+            ).fetchone()
+            if meta_row is None:
+                with self._cache_lock:
+                    self._mem_cache.pop(norm, None)
+                return None
+
+            fetched_at = float(meta_row["fetched_at"])
+            last_error = meta_row["last_error"]
+            with self._cache_lock:
+                cached = self._mem_cache.get(norm)
+                if (
+                    cached is not None
+                    and cached.fetched_at == fetched_at
+                    and cached.last_error == last_error
+                ):
+                    return cached
+
             row = conn.execute(
                 """
                 SELECT vault_address, is_preset, snapshot_gzip, apy, net_apy,
@@ -162,7 +185,7 @@ class VaultStore:
             return None
         raw_json = gzip.decompress(row["snapshot_gzip"]).decode("utf-8")
         snapshot = VaultSnapshot.model_validate_json(raw_json)
-        return VaultRecord(
+        record = VaultRecord(
             vault_address=row["vault_address"],
             snapshot=snapshot,
             apy_meta={
@@ -174,6 +197,12 @@ class VaultStore:
             is_preset=bool(row["is_preset"]),
             last_error=row["last_error"],
         )
+        with self._cache_lock:
+            if len(self._mem_cache) >= self._mem_cache_max and norm not in self._mem_cache:
+                oldest_key = min(self._mem_cache, key=lambda k: self._mem_cache[k].fetched_at)
+                self._mem_cache.pop(oldest_key, None)
+            self._mem_cache[norm] = record
+        return record
 
     def get_fetched_at(self, vault_address: str) -> float | None:
         norm = normalize_vault_address(vault_address)
@@ -318,7 +347,7 @@ class VaultStore:
                         (self.max_custom_vaults,),
                     )
 
-        return VaultRecord(
+        record = VaultRecord(
             vault_address=norm,
             snapshot=snapshot,
             apy_meta={
@@ -330,6 +359,12 @@ class VaultStore:
             is_preset=bool(effective_is_preset),
             last_error=None,
         )
+        with self._cache_lock:
+            if len(self._mem_cache) >= self._mem_cache_max and norm not in self._mem_cache:
+                oldest_key = min(self._mem_cache, key=lambda k: self._mem_cache[k].fetched_at)
+                self._mem_cache.pop(oldest_key, None)
+            self._mem_cache[norm] = record
+        return record
 
     def record_attempt_error(self, vault_address: str, error_msg: str) -> None:
         """Record a failed background attempt without overwriting existing snapshot data."""

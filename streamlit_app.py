@@ -13,7 +13,6 @@ side-by-side.
 from __future__ import annotations
 
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -437,25 +436,12 @@ def _get_vault_backend() -> tuple[VaultStore, BackgroundVaultRefresher]:
     return store, refresher
 
 
-@st.cache_data(ttl=300, max_entries=64, show_spinner=False)
-def _read_stored_record_cached(vault_address: str, fetched_at: float) -> VaultRecord | None:
-    """Memoize decompressed SQLite record by (address, fetched_at) for instant slider drags."""
-    store, _ = _get_vault_backend()
-    return store.get_latest(vault_address)
-
-
 def _load_vault_record(vault_address: str) -> VaultRecord:
-    """Load vault record from SQLite (using silent background sync for preset vaults)."""
-    store, refresher = _get_vault_backend()
+    """Load vault record from SQLite (using VaultStore's built-in memory cache)."""
+    _, refresher = _get_vault_backend()
     norm = normalize_vault_address(vault_address)
     if norm is None:
         raise ValueError(f"Invalid Ethereum address: {vault_address}")
-    fetched_at = store.get_fetched_at(norm)
-    is_preset = norm in refresher._preset_set
-    if fetched_at is not None and (is_preset or (time.time() - fetched_at) < refresher.interval_seconds):
-        rec = _read_stored_record_cached(norm, fetched_at)
-        if rec is not None:
-            return rec
     return refresher.get_or_fetch(norm)
 
 
