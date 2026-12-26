@@ -13,6 +13,8 @@ side-by-side.
 from __future__ import annotations
 
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,15 +31,18 @@ from dashboard_scoring import (  # noqa: E402
     build_hexagon_radar_svg,
     classify_collateral_tier,
     compute_vault_scorecard,
-    fetch_vault_apy_meta,
 )
-from mvcf import (  # noqa: E402
-    fetch_vault_snapshot,
-    run_all_detectors,
-)
+from mvcf import run_all_detectors  # noqa: E402
 from mvcf.detectors import CollateralCascade, DetectorResult, OracleFreezeReplay  # noqa: E402
 from mvcf.report import humanize_amount  # noqa: E402
 from mvcf.state import VaultSnapshot  # noqa: E402
+from vault_store import (  # noqa: E402
+    BackgroundVaultRefresher,
+    CustomFetchRateLimitError,
+    VaultRecord,
+    VaultStore,
+    normalize_vault_address,
+)
 
 # Curated Ethereum mainnet (chainId=1) listed MetaMorpho vaults across
 # different curators, base assets, and collateral risk profiles.
@@ -237,8 +242,10 @@ TEXT: dict[str, dict[str, str]] = {
         "vault_custom_option": "自定义合约地址 (手动输入 0x...)",
         "vault_addr_label": "自定义金库合约地址 (0x...)",
         "vault_addr_help": "输入任意以太坊主网 MetaMorpho 金库地址。",
-        "refresh_btn": "刷新当前金库实时数据",
-        "cache_note": "实时快照本地缓存 5 分钟，拖动下方滑块可秒级重算，无需重复请求接口。",
+        "invalid_addr": "请输入合法的以太坊合约地址（以 0x 开头的 40 位十六进制字符）。",
+        "custom_rate_limited": "查询过于频繁，请稍后再试。",
+        "sync_pending": "--",
+        "vault_synced_at": "数据更新时间",
         "current_vault_prefix": "当前分析金库",
         "contract_label": "合约地址",
         "params_header": "压力测试参数",
@@ -327,8 +334,10 @@ TEXT: dict[str, dict[str, str]] = {
         "vault_custom_option": "Custom vault address (0x...)",
         "vault_addr_label": "Custom vault address (0x...)",
         "vault_addr_help": "Paste any Ethereum mainnet MetaMorpho vault address.",
-        "refresh_btn": "Refresh live data",
-        "cache_note": "Live snapshots are cached for 5 minutes so slider adjustments recompute instantly.",
+        "invalid_addr": "Please enter a valid Ethereum contract address (0x followed by 40 hex characters).",
+        "custom_rate_limited": "Too many requests. Please try again shortly.",
+        "sync_pending": "--",
+        "vault_synced_at": "Updated",
         "current_vault_prefix": "Active vault",
         "contract_label": "Contract",
         "params_header": "Detector parameters",
@@ -412,16 +421,48 @@ DETECTOR_LABELS_ZH: dict[str, str] = {
 }
 
 
-@st.cache_data(ttl=300, show_spinner=True)
-def _fetch_live_snapshot_cached(vault_address: str) -> VaultSnapshot:
-    """Cache live Morpho Blue API fetches for 5 minutes so slider drags are instant."""
-    return fetch_vault_snapshot(vault_address)
+@st.cache_resource
+def _get_vault_backend() -> tuple[VaultStore, BackgroundVaultRefresher]:
+    """Singleton SQLite store + silent daemon background refresher for the process."""
+    store = VaultStore()
+    refresher = BackgroundVaultRefresher(
+        store=store,
+        preset_addresses=[v["address"] for v in PRESET_VAULTS],
+        symbol_map=KNOWN_COLLATERAL_SYMBOLS,
+        interval_seconds=300,
+        stagger_seconds=1.5,
+        custom_rate_limit_per_min=3,
+    )
+    refresher.start()
+    return store, refresher
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def _fetch_apy_cached(vault_address: str) -> dict[str, float | None]:
-    """Cache live APY/TVL metadata for 5 minutes."""
-    return fetch_vault_apy_meta(vault_address, chain_id=1)
+@st.cache_data(ttl=300, max_entries=64, show_spinner=False)
+def _read_stored_record_cached(vault_address: str, fetched_at: float) -> VaultRecord | None:
+    """Memoize decompressed SQLite record by (address, fetched_at) for instant slider drags."""
+    store, _ = _get_vault_backend()
+    return store.get_latest(vault_address)
+
+
+def _load_vault_record(vault_address: str) -> VaultRecord:
+    """Load vault record from SQLite (using silent background sync for preset vaults)."""
+    store, refresher = _get_vault_backend()
+    norm = normalize_vault_address(vault_address)
+    if norm is None:
+        raise ValueError(f"Invalid Ethereum address: {vault_address}")
+    fetched_at = store.get_fetched_at(norm)
+    is_preset = norm in refresher._preset_set
+    if fetched_at is not None and (is_preset or (time.time() - fetched_at) < refresher.interval_seconds):
+        rec = _read_stored_record_cached(norm, fetched_at)
+        if rec is not None:
+            return rec
+    return refresher.get_or_fetch(norm)
+
+
+def _format_sync_time(ts: float | None, pending_text: str) -> str:
+    if ts is None:
+        return pending_text
+    return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
 
 
 def format_collateral_label(addr: str) -> str:
@@ -762,11 +803,8 @@ with st.sidebar:
         selected_preset = preset_labels[picked_label]
         active_vault_addr = selected_preset["address"]
 
-    if st.button(t["refresh_btn"], width="stretch"):
-        _fetch_live_snapshot_cached.clear()
-        _fetch_apy_cached.clear()
-        st.rerun()
-    st.caption(t["cache_note"])
+    normalized_vault_addr = normalize_vault_address(active_vault_addr)
+    _get_vault_backend()
 
     st.divider()
     st.header(t["params_header"])
@@ -790,24 +828,34 @@ tab_single, tab_compare = st.tabs([t["tab_single"], t["tab_compare"]])
 
 # ==================== TAB 1: SINGLE VAULT ANALYSIS ====================
 with tab_single:
-    if selected_preset is not None:
-        desc = selected_preset["desc_zh"] if lang == "zh" else selected_preset["desc_en"]
-        addr = selected_preset["address"]
-        st.info(
-            f"**{t['current_vault_prefix']}：{selected_preset['name']}**（`{selected_preset['asset']}`）"
-            f" — {desc}\n\n"
-            f"{t['contract_label']}：`{addr}` · "
-            f"[Morpho 官网页面](https://app.morpho.org/ethereum/vault/{addr}) · "
-            f"[Etherscan](https://etherscan.io/address/{addr})"
-        )
+    if normalized_vault_addr is None:
+        st.error(t["invalid_addr"])
+        st.stop()
 
     try:
-        snap = _fetch_live_snapshot_cached(active_vault_addr)
+        record = _load_vault_record(normalized_vault_addr)
+    except CustomFetchRateLimitError:
+        st.warning(t["custom_rate_limited"])
+        st.stop()
     except Exception as e:
         st.error(f"{t['load_error']}: {e}")
         st.stop()
 
-    apy_meta = _fetch_apy_cached(active_vault_addr)
+    snap = record.snapshot
+    apy_meta = record.apy_meta
+
+    if selected_preset is not None:
+        desc = selected_preset["desc_zh"] if lang == "zh" else selected_preset["desc_en"]
+        addr = selected_preset["address"]
+        synced_str = _format_sync_time(record.fetched_at, t["sync_pending"])
+        st.info(
+            f"**{t['current_vault_prefix']}：{selected_preset['name']}**（`{selected_preset['asset']}`）"
+            f" — {desc}\n\n"
+            f"{t['contract_label']}：`{addr}` · "
+            f"{t['vault_synced_at']}：`{synced_str}` · "
+            f"[Morpho 官网页面](https://app.morpho.org/ethereum/vault/{addr}) · "
+            f"[Etherscan](https://etherscan.io/address/{addr})"
+        )
 
     results = run_all_detectors(
         snap,
@@ -1054,8 +1102,11 @@ with tab_compare:
         for idx, v in enumerate(PRESET_VAULTS):
             progress.progress((idx + 1) / len(PRESET_VAULTS), text=f"{t['compare_loading']} ({v['name']})")
             try:
-                v_snap = _fetch_live_snapshot_cached(v["address"])
-                v_apy = _fetch_apy_cached(v["address"])
+                v_addr = normalize_vault_address(v["address"])
+                assert v_addr is not None
+                v_rec = _load_vault_record(v_addr)
+                v_snap = v_rec.snapshot
+                v_apy = v_rec.apy_meta
                 v_res = run_all_detectors(
                     v_snap,
                     oracle_drift=oracle_drift,

@@ -14,7 +14,7 @@
 在原项目 6 大反事实风险检测器基础上，新增了面向日常研究与对比决策的交互式能力：
 
 1. **中英双语前端界面（默认中文）**：全界面汉化，所有压力参数与 DeFi 术语均配通俗解释，支持右上角菜单（`⋮`）一键切换 `中文 / English`。
-2. **预置 12 个以太坊主网代表性 Morpho 金库**：按金库名称直接切换（涵盖 `Steakhouse`、`Gauntlet Prime / Core / RWA / Frontier`、`Smokehouse`、`Yearn` 等蓝筹、Pendle PT 套娃、链上美股/RWA、USDT/WETH/DAI 金库），同时支持手动输入任意主网金库合约地址，内置 5 分钟本地缓存加速参数调节。
+2. **预置 12 个以太坊主网代表性 Morpho 金库 + SQLite 静默后台同步**：按金库名称直接切换（涵盖 `Steakhouse`、`Gauntlet Prime / Core / RWA / Frontier`、`Smokehouse`、`Yearn` 等蓝筹、Pendle PT 套娃、链上美股/RWA、USDT/WETH/DAI 金库），同时支持手动输入任意主网金库合约地址；服务端单进程后台守护线程每 5 分钟静默同步至 SQLite（WAL 模式 + gzip 压缩），前端只读查询、用户无法主动触发全站刷新。
 3. **底层抵押市场穿透与风险分层表**：自动解析 50+ 主网常见抵押品符号（如 `wstETH`、`cbBTC`、`XAUt`、`syrupUSDC`、`SPYon`、`QQQon`、`TSLAon`、各类 `PT-*`），按 `T1 蓝筹` / `T2 生息衍生` / `T3 套娃·RWA·未知` 分层展示供给、借出、闲置流动性、利用率与清算线（LLTV）。
 4. **白盒六维风险评分（0–100 / A–D 级）与正六边形雷达图**：
    - 六个维度：**抗预言机穿仓（20%）**、**流动性与抗挤兑（20%）**、**底层抵押物品质（20%）**、**抗暴跌清算（15%）**、**借款人安全垫（15%）**、**存户分散度（10%）**；
@@ -68,6 +68,7 @@ uv pip install --python .venv/bin/python -e ".[dev,streamlit]"
 - **核心模块**：
   - `src/mvcf/`：上游反事实检测器、Pydantic 领域模型、Morpho GraphQL 抓取与报告导出；
   - `dashboard_scoring.py`：白盒六维评分模型、抵押物风险分层、实时 APY 拉取与 SVG 正六边形雷达图；
+  - `vault_store.py`：SQLite（WAL 模式）快照持久化、历史趋势摘要记录与单进程后台静默同步守护线程；
   - `streamlit_app.py`：中英双语交互式看板与 12 金库横向对比页。
 
 ---

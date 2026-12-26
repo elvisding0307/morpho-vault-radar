@@ -27,3 +27,8 @@ Thumbs.db
 # Secrets
 .env
 *.key
+
+# Runtime SQLite database
+data/*.db
+data/*.db-wal
+data/*.db-shm
