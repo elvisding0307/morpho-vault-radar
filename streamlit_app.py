@@ -5,9 +5,9 @@ Run locally:
     streamlit run streamlit_app.py
 
 Curator workflow: pick a preset Ethereum mainnet Morpho vault by name (or paste
-a custom vault address / load an offline fixture), inspect the 6-dimension
-hexagon risk radar + concrete 0-100 score + underlying collateral breakdown,
-or compare all 12 preset vaults side-by-side.
+a custom vault address), inspect the 6-dimension hexagon risk radar + concrete
+0-100 score + underlying collateral breakdown, or compare all 12 preset vaults
+side-by-side.
 """
 
 from __future__ import annotations
@@ -32,11 +32,8 @@ from dashboard_scoring import (  # noqa: E402
     fetch_vault_apy_meta,
 )
 from mvcf import (  # noqa: E402
-    diff_snapshots,
     fetch_vault_snapshot,
-    load_fixture,
     run_all_detectors,
-    summarize_diff,
 )
 from mvcf.detectors import CollateralCascade, DetectorResult, OracleFreezeReplay  # noqa: E402
 from mvcf.report import humanize_amount  # noqa: E402
@@ -234,14 +231,8 @@ TEXT: dict[str, dict[str, str]] = {
         ),
         "tab_single": "单金库深度体检",
         "tab_compare": "12 大主网金库横向对比榜",
-        "source_header": "快照数据源",
-        "source_label": "数据来源",
-        "source_fixture": "本地样例 (Fixture)",
-        "source_live": "实时主网 (Morpho Blue API)",
-        "fixture_label": "选择样例快照",
-        "fixture_steakhouse": "Steakhouse USDC 演示快照（常规金库）",
-        "fixture_distressed": "单市场高危承压快照（极端演示）",
-        "vault_select_label": "选择以太坊主网金库",
+        "source_header": "以太坊主网金库",
+        "vault_select_label": "选择金库",
         "vault_select_help": "已内置 12 个以太坊主网代表性 Morpho 金库，按名称切换即可直接分析；也可选最后一项手动粘贴任意合约地址。",
         "vault_custom_option": "自定义合约地址 (手动输入 0x...)",
         "vault_addr_label": "自定义金库合约地址 (0x...)",
@@ -305,10 +296,6 @@ TEXT: dict[str, dict[str, str]] = {
         "chart_frac_y": "风险债务占比",
         "findings_header": "各检测器详细诊断",
         "raw_evidence": "查看原始证据字段 (JSON)",
-        "diff_expander": "与其他快照对比变化 (Diff)",
-        "diff_select": "选择用于对比的基准样例",
-        "diff_none": "（不对比）",
-        "diff_mismatch": "无法对比：两个快照所属的金库地址不同",
         "compare_intro": (
             "点击下方按钮，一次性拉取全部 12 个以太坊主网预置金库的最新状态，按当前左侧栏的压力参数统一打分，"
             "帮你直观对比「安全分 vs 实时 APY」的性价比。"
@@ -334,14 +321,8 @@ TEXT: dict[str, dict[str, str]] = {
         ),
         "tab_single": "Single Vault Analysis",
         "tab_compare": "12-Vault Leaderboard",
-        "source_header": "Snapshot source",
-        "source_label": "Source",
-        "source_fixture": "Fixture",
-        "source_live": "Live (Morpho Blue API)",
-        "fixture_label": "Fixture",
-        "fixture_steakhouse": "steakhouse_usdc_snapshot_demo",
-        "fixture_distressed": "distressed_single_market_demo",
-        "vault_select_label": "Select Ethereum Mainnet Vault",
+        "source_header": "Ethereum Mainnet Vault",
+        "vault_select_label": "Select Vault",
         "vault_select_help": "12 curated Ethereum mainnet MetaMorpho vaults pre-configured by name, or choose custom address.",
         "vault_custom_option": "Custom vault address (0x...)",
         "vault_addr_label": "Custom vault address (0x...)",
@@ -403,10 +384,6 @@ TEXT: dict[str, dict[str, str]] = {
         "chart_frac_y": "Risk Debt Fraction",
         "findings_header": "Per-detector findings",
         "raw_evidence": "Raw evidence (JSON)",
-        "diff_expander": "Compare to another snapshot (diff)",
-        "diff_select": "Compare against fixture",
-        "diff_none": "(none)",
-        "diff_mismatch": "Cannot diff: vault addresses differ",
         "compare_intro": (
             "Fetch all 12 curated Ethereum mainnet vaults and score them under the current "
             "sidebar stress parameters to compare Safety Score vs Live APY."
@@ -570,81 +547,226 @@ def _render_sweep_chart(
     )
 
 
+if "ui_lang" not in st.session_state:
+    qp_lang = st.query_params.get("lang")
+    st.session_state["ui_lang"] = "en" if qp_lang == "en" else "zh"
+
+lang: str = st.session_state["ui_lang"]
+t = TEXT[lang]
+
 st.set_page_config(
-    page_title="Morpho Vault Counterfactuals",
+    page_title=t["page_title"],
     page_icon="🔍",
     layout="wide",
 )
 
+
+def _set_ui_lang(target: str) -> None:
+    st.session_state["ui_lang"] = target
+
+
+def _mount_main_menu_lang_switcher(current_lang: str) -> None:
+    """Inject a 中文 / English language switcher into Streamlit's top-right ⋮ menu."""
+    st.markdown(
+        """
+        <style>
+        .st-key-ui_lang_hidden_box {
+            position: fixed !important;
+            left: -9999px !important;
+            top: -9999px !important;
+            width: 1px !important;
+            height: 1px !important;
+            overflow: hidden !important;
+            opacity: 0 !important;
+            pointer-events: none !important;
+            margin: 0 !important;
+            padding: 0 !important;
+        }
+        /* Hide Deploy button in top-right toolbar */
+        [data-testid="stAppDeployButton"] {
+            display: none !important;
+        }
+        /* Keep ONLY language switcher and theme switcher inside top-right ⋮ menu */
+        [data-testid="stMainMenuList"] > :not([data-mvcf-lang-group="true"]):not([data-mvcf-lang-divider="true"]):not([data-testid="stThemeSwitcher"]) {
+            display: none !important;
+        }
+        /* Hide "Made with Streamlit" footer inside top-right ⋮ menu */
+        [data-testid="stMainMenuPopover"] > div > :not([data-testid="stMainMenuList"]) {
+            display: none !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    with st.container(key="ui_lang_hidden_box"):
+        st.button("中文", key="ui_lang_btn_zh", on_click=_set_ui_lang, args=("zh",))
+        st.button("English", key="ui_lang_btn_en", on_click=_set_ui_lang, args=("en",))
+        js_code = (
+            """
+            <script>
+            (function() {
+              const win = window.parent;
+              const doc = win.document;
+              win.__mvcfCurrentLang = "__LANG__";
+
+              function triggerLang(target) {
+                const menuBtn = doc.querySelector('[data-testid="stMainMenuButton"]');
+                if (menuBtn && menuBtn.getAttribute("aria-expanded") === "true") {
+                  menuBtn.click();
+                }
+                if (target === win.__mvcfCurrentLang) return;
+                setTimeout(function() {
+                  const btn = doc.querySelector(".st-key-ui_lang_btn_" + target + " button");
+                  if (btn) btn.click();
+                }, 0);
+              }
+
+              function injectIntoMainMenu() {
+                const list = doc.querySelector('[data-testid="stMainMenuList"]');
+                if (!list) return;
+
+                let group = list.querySelector('[data-mvcf-lang-group="true"]');
+                const activeLang = win.__mvcfCurrentLang || "zh";
+
+                if (group && group.getAttribute("data-mvcf-rendered-lang") === activeLang) {
+                  return;
+                }
+
+                if (!group) {
+                  group = doc.createElement("div");
+                  group.setAttribute("data-mvcf-lang-group", "true");
+                  group.setAttribute("role", "group");
+                  group.setAttribute("aria-label", "Language");
+                  group.style.cssText =
+                    "display:flex;flex-direction:column;gap:4px;padding:2px 0;";
+
+                  const title = doc.createElement("div");
+                  title.setAttribute("data-mvcf-lang-title", "true");
+                  title.style.cssText =
+                    "font-size:12px;opacity:0.65;padding:0 8px;user-select:none;";
+
+                  const row = doc.createElement("div");
+                  row.style.cssText =
+                    "display:flex;flex-direction:row;gap:4px;width:100%;";
+
+                  ["zh", "en"].forEach(function(code) {
+                    const btn = doc.createElement("button");
+                    btn.type = "button";
+                    btn.setAttribute("role", "menuitemradio");
+                    btn.setAttribute("data-mvcf-lang-opt", code);
+                    btn.textContent = code === "zh" ? "中文" : "English";
+                    btn.style.cssText =
+                      "flex:1;padding:6px 10px;border:none;border-radius:6px;cursor:pointer;" +
+                      "font-size:14px;color:inherit;transition:background-color 0.15s ease;";
+                    btn.addEventListener("mouseenter", function() {
+                      if (win.__mvcfCurrentLang !== code) {
+                        btn.style.backgroundColor = "rgba(128,128,128,0.12)";
+                      }
+                    });
+                    btn.addEventListener("mouseleave", function() {
+                      btn.style.backgroundColor =
+                        win.__mvcfCurrentLang === code ? "rgba(128,128,128,0.22)" : "transparent";
+                    });
+                    btn.addEventListener("click", function(e) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      triggerLang(code);
+                    });
+                    row.appendChild(btn);
+                  });
+
+                  group.appendChild(title);
+                  group.appendChild(row);
+
+                  const divider = doc.createElement("div");
+                  divider.setAttribute("role", "separator");
+                  divider.setAttribute("aria-hidden", "true");
+                  divider.setAttribute("data-mvcf-lang-divider", "true");
+                  divider.style.cssText =
+                    "height:1px;background:rgba(128,128,128,0.2);margin:4px 0;";
+
+                  list.insertBefore(divider, list.firstChild);
+                  list.insertBefore(group, divider);
+                }
+
+                group.setAttribute("data-mvcf-rendered-lang", activeLang);
+                const titleEl = group.querySelector('[data-mvcf-lang-title="true"]');
+                const desiredTitle =
+                  activeLang === "zh" ? "界面语言 / Language" : "Language / 界面语言";
+                if (titleEl && titleEl.textContent !== desiredTitle) {
+                  titleEl.textContent = desiredTitle;
+                }
+                group.querySelectorAll("[data-mvcf-lang-opt]").forEach(function(btn) {
+                  const code = btn.getAttribute("data-mvcf-lang-opt");
+                  const isActive = code === activeLang;
+                  btn.setAttribute("aria-checked", isActive ? "true" : "false");
+                  btn.style.fontWeight = isActive ? "600" : "400";
+                  btn.style.backgroundColor = isActive
+                    ? "rgba(128,128,128,0.22)"
+                    : "transparent";
+                });
+              }
+
+              if (win.__mvcfLangObserver) {
+                win.__mvcfLangObserver.disconnect();
+              }
+              win.__mvcfLangObserver = new MutationObserver(function() {
+                injectIntoMainMenu();
+              });
+              win.__mvcfLangObserver.observe(doc.body, { childList: true, subtree: true });
+              injectIntoMainMenu();
+            })();
+            </script>
+            """.replace("__LANG__", current_lang)
+        )
+        if hasattr(st, "iframe"):
+            st.iframe(js_code, height=1)
+        else:
+            import streamlit.components.v1 as components
+
+            components.html(js_code, height=0)
+
+
+_mount_main_menu_lang_switcher(lang)
+
 selected_preset: dict[str, str] | None = None
-is_live_mode = False
 active_vault_addr = ""
 
-# -- Sidebar: language + source + preset vaults + parameters --
+st.title(t["title"])
+st.caption(t["caption"])
+
+# -- Sidebar: live mainnet vaults + parameters --
 with st.sidebar:
-    lang_choice = st.radio(
-        "界面语言 / Language",
-        ["中文", "English"],
-        index=0,
-        horizontal=True,
-    )
-    lang = "zh" if lang_choice == "中文" else "en"
-    t = TEXT[lang]
-
-    st.divider()
     st.header(t["source_header"])
-    source = st.radio(
-        t["source_label"],
-        [t["source_live"], t["source_fixture"]],
+    preset_labels: dict[str, dict[str, str]] = {}
+    for v in PRESET_VAULTS:
+        tag = v["tag_zh"] if lang == "zh" else v["tag_en"]
+        display = f"{v['name']} · {tag}"
+        preset_labels[display] = v
+
+    vault_options = [*preset_labels.keys(), t["vault_custom_option"]]
+    picked_label = st.selectbox(
+        t["vault_select_label"],
+        vault_options,
         index=0,
+        help=t["vault_select_help"],
     )
 
-    fixture_map = {
-        t["fixture_steakhouse"]: "steakhouse_usdc_snapshot_demo",
-        t["fixture_distressed"]: "distressed_single_market_demo",
-    }
-
-    if source == t["source_fixture"]:
-        fixture_label = st.selectbox(t["fixture_label"], list(fixture_map.keys()))
-        fixture_name = fixture_map[fixture_label]
-
-        def snap_loader() -> VaultSnapshot:
-            return load_fixture(fixture_name)
-
+    if picked_label == t["vault_custom_option"]:
+        active_vault_addr = st.text_input(
+            t["vault_addr_label"],
+            value="0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB",
+            help=t["vault_addr_help"],
+        ).strip()
     else:
-        is_live_mode = True
-        preset_labels: dict[str, dict[str, str]] = {}
-        for v in PRESET_VAULTS:
-            tag = v["tag_zh"] if lang == "zh" else v["tag_en"]
-            display = f"{v['name']} · {tag}"
-            preset_labels[display] = v
+        selected_preset = preset_labels[picked_label]
+        active_vault_addr = selected_preset["address"]
 
-        vault_options = [*preset_labels.keys(), t["vault_custom_option"]]
-        picked_label = st.selectbox(
-            t["vault_select_label"],
-            vault_options,
-            index=0,
-            help=t["vault_select_help"],
-        )
-
-        if picked_label == t["vault_custom_option"]:
-            active_vault_addr = st.text_input(
-                t["vault_addr_label"],
-                value="0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB",
-                help=t["vault_addr_help"],
-            ).strip()
-        else:
-            selected_preset = preset_labels[picked_label]
-            active_vault_addr = selected_preset["address"]
-
-        if st.button(t["refresh_btn"], width="stretch"):
-            _fetch_live_snapshot_cached.clear()
-            _fetch_apy_cached.clear()
-            st.rerun()
-        st.caption(t["cache_note"])
-
-        def snap_loader() -> VaultSnapshot:
-            return _fetch_live_snapshot_cached(active_vault_addr)
+    if st.button(t["refresh_btn"], width="stretch"):
+        _fetch_live_snapshot_cached.clear()
+        _fetch_apy_cached.clear()
+        st.rerun()
+    st.caption(t["cache_note"])
 
     st.divider()
     st.header(t["params_header"])
@@ -664,9 +786,6 @@ with st.sidebar:
         t["gas_gwei"], 5, 200, 30, help=t["gas_gwei_help"]
     )
 
-st.title(t["title"])
-st.caption(t["caption"])
-
 tab_single, tab_compare = st.tabs([t["tab_single"], t["tab_compare"]])
 
 # ==================== TAB 1: SINGLE VAULT ANALYSIS ====================
@@ -683,12 +802,12 @@ with tab_single:
         )
 
     try:
-        snap = snap_loader()
+        snap = _fetch_live_snapshot_cached(active_vault_addr)
     except Exception as e:
         st.error(f"{t['load_error']}: {e}")
         st.stop()
 
-    apy_meta = _fetch_apy_cached(active_vault_addr) if is_live_mode else {}
+    apy_meta = _fetch_apy_cached(active_vault_addr)
 
     results = run_all_detectors(
         snap,
@@ -921,22 +1040,6 @@ with tab_single:
             with st.container():
                 st.caption(t["raw_evidence"])
                 st.json(r.evidence)
-
-    # -- Optional diff against another fixture --
-    st.divider()
-    with st.expander(t["diff_expander"]):
-        compare_options = [t["diff_none"], *fixture_map.keys()]
-        other_label = st.selectbox(t["diff_select"], compare_options, index=0)
-        if other_label != t["diff_none"]:
-            other = load_fixture(fixture_map[other_label])
-            if other.vault_address.lower() == snap.vault_address.lower():
-                diff = diff_snapshots(other, snap)
-                st.code(summarize_diff(diff))
-            else:
-                st.warning(
-                    f"{t['diff_mismatch']} "
-                    f"({other.vault_address[:8]}... vs {snap.vault_address[:8]}...)"
-                )
 
 # ==================== TAB 2: 12-VAULT LEADERBOARD ====================
 with tab_compare:
