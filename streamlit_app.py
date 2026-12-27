@@ -492,6 +492,7 @@ TEXT: dict[str, dict[str, str]] = {
         "gas_gwei": "链上 Gas 价格 (gwei)",
         "gas_gwei_help": "用于估算清算人执行一次清算的链上成本，判断小额仓位是否会因无利可图而滞留。",
         "load_error": "快照加载失败",
+        "loading_vault": "正在加载 {chain} ·「{vault}」数据中，请稍候...",
         "score_header": "综合安全评分与六边形六维图",
         "score_total": "综合安全分",
         "score_grade": "风险评级",
@@ -585,6 +586,7 @@ TEXT: dict[str, dict[str, str]] = {
         "gas_gwei": "Gas price (gwei)",
         "gas_gwei_help": "Assumed gas price used to estimate liquidation profitability.",
         "load_error": "Failed to load snapshot",
+        "loading_vault": "Loading data for {vault} on {chain}...",
         "score_header": "Overall Risk Score & 6-Axis Hexagon Radar",
         "score_total": "Safety Score",
         "score_grade": "Risk Grade",
@@ -1082,15 +1084,32 @@ with tab_single:
         st.error(t["invalid_addr"])
         st.stop()
 
+    vault_display_name = (
+        selected_preset["name"]
+        if selected_preset is not None
+        else f"{normalized_vault_addr[:6]}...{normalized_vault_addr[-4:]}"
+    )
+    cache = _get_vault_cache()
+    cached_record = cache.get_cached(normalized_vault_addr, chain_id=selected_chain_id)
+
     try:
-        record = _load_vault_record(normalized_vault_addr, chain_id=selected_chain_id)
+        if cached_record is not None:
+            record = cached_record
+            snap = record.snapshot
+            apy_meta = record.apy_meta
+            active_symbol_map = _get_symbol_map_for_snapshot(selected_chain_id, snap)
+        else:
+            loading_msg = t["loading_vault"].format(
+                chain=chain_display_name, vault=vault_display_name
+            )
+            with st.spinner(loading_msg, show_time=True):
+                record = _load_vault_record(normalized_vault_addr, chain_id=selected_chain_id)
+                snap = record.snapshot
+                apy_meta = record.apy_meta
+                active_symbol_map = _get_symbol_map_for_snapshot(selected_chain_id, snap)
     except Exception as e:
         st.error(f"{t['load_error']}: {e}")
         st.stop()
-
-    snap = record.snapshot
-    apy_meta = record.apy_meta
-    active_symbol_map = _get_symbol_map_for_snapshot(selected_chain_id, snap)
 
     if selected_preset is not None:
         desc = selected_preset["desc_zh"] if lang == "zh" else selected_preset["desc_en"]
@@ -1360,44 +1379,45 @@ with tab_compare:
         rows: list[dict[str, Any]] = []
         loading_txt = t["compare_loading"].format(chain=chain_display_name)
         progress = st.progress(0, text=loading_txt)
-        for idx, v in enumerate(chain_vaults):
-            progress.progress(
-                (idx + 1) / len(chain_vaults),
-                text=f"{loading_txt} ({v['name']})",
-            )
-            try:
-                v_addr = normalize_vault_address(v["address"])
-                assert v_addr is not None
-                v_rec = _load_vault_record(v_addr, chain_id=selected_chain_id)
-                v_snap = v_rec.snapshot
-                v_apy = v_rec.apy_meta
-                v_sym_map = _get_symbol_map_for_snapshot(selected_chain_id, v_snap)
-                v_res = run_all_detectors(
-                    v_snap,
-                    oracle_drift=oracle_drift,
-                    collateral_shock=collateral_shock,
-                    top_n_exit=top_n_exit,
-                    util_band=util_band,
-                    gas_gwei=gas_gwei,
+        with st.spinner(loading_txt, show_time=True):
+            for idx, v in enumerate(chain_vaults):
+                progress.progress(
+                    idx / len(chain_vaults),
+                    text=f"{loading_txt} ({idx + 1}/{len(chain_vaults)} · {v['name']})",
                 )
-                v_sc = compute_vault_scorecard(v_snap, v_res, v_sym_map)
-                apy_pct = round((v_apy.get("apy") or 0.0) * 100, 2)
-                tvl_m = round((v_apy.get("tvl_usd") or 0.0) / 1e6, 2)
-                row: dict[str, Any] = {
-                    t["compare_col_name"]: v["name"],
-                    t["compare_col_asset"]: v["asset"],
-                    t["compare_col_tvl"]: tvl_m,
-                    t["compare_col_apy"]: apy_pct,
-                    t["compare_col_score"]: v_sc.total_score,
-                    t["compare_col_grade"]: v_sc.grade,
-                    t["compare_col_t3"]: f"{v_sc.tier_mix[3]:.0%}",
-                }
-                for meta in DIMENSION_META:
-                    dim_col = meta["label_zh"] if lang == "zh" else meta["label_en"]
-                    row[dim_col] = round(v_sc.dimensions[meta["key"]], 0)
-                rows.append(row)
-            except Exception as exc:  # noqa: BLE001
-                st.warning(f"{v['name']}: {exc}")
+                try:
+                    v_addr = normalize_vault_address(v["address"])
+                    assert v_addr is not None
+                    v_rec = _load_vault_record(v_addr, chain_id=selected_chain_id)
+                    v_snap = v_rec.snapshot
+                    v_apy = v_rec.apy_meta
+                    v_sym_map = _get_symbol_map_for_snapshot(selected_chain_id, v_snap)
+                    v_res = run_all_detectors(
+                        v_snap,
+                        oracle_drift=oracle_drift,
+                        collateral_shock=collateral_shock,
+                        top_n_exit=top_n_exit,
+                        util_band=util_band,
+                        gas_gwei=gas_gwei,
+                    )
+                    v_sc = compute_vault_scorecard(v_snap, v_res, v_sym_map)
+                    apy_pct = round((v_apy.get("apy") or 0.0) * 100, 2)
+                    tvl_m = round((v_apy.get("tvl_usd") or 0.0) / 1e6, 2)
+                    row: dict[str, Any] = {
+                        t["compare_col_name"]: v["name"],
+                        t["compare_col_asset"]: v["asset"],
+                        t["compare_col_tvl"]: tvl_m,
+                        t["compare_col_apy"]: apy_pct,
+                        t["compare_col_score"]: v_sc.total_score,
+                        t["compare_col_grade"]: v_sc.grade,
+                        t["compare_col_t3"]: f"{v_sc.tier_mix[3]:.0%}",
+                    }
+                    for meta in DIMENSION_META:
+                        dim_col = meta["label_zh"] if lang == "zh" else meta["label_en"]
+                        row[dim_col] = round(v_sc.dimensions[meta["key"]], 0)
+                    rows.append(row)
+                except Exception as exc:  # noqa: BLE001
+                    st.warning(f"{v['name']}: {exc}")
         progress.empty()
 
         if rows:
