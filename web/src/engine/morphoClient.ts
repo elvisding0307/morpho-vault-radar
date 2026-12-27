@@ -26,6 +26,12 @@ const marketConfigCache = new Map<string, MarketConfigRaw>();
 const tokenSymbolCache = new Map<string, string>();
 const vaultVersionCache = new Map<string, "v1" | "v2">();
 
+function boundedSet<K, V>(map: Map<K, V>, key: K, val: V): void {
+  if (map.size < META_CACHE_MAX) {
+    map.set(key, val);
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -113,16 +119,14 @@ async function detectVaultMeta(
       { allow404: true, signal },
     );
     if (res?.data) {
-      if (vaultVersionCache.size < META_CACHE_MAX) {
-        vaultVersionCache.set(cacheKey, ver);
-      }
+      boundedSet(vaultVersionCache, cacheKey, ver);
       return { version: ver, meta: res.data };
     }
   }
   throw new Error(`Vault ${vaultAddress} not found on chain ${chainId}`);
 }
 
-function extractAllocations(
+export function extractAllocations(
   version: "v1" | "v2",
   payload: Record<string, unknown> | null,
 ): Array<{ marketId: string; supplyCap: bigint }> {
@@ -190,9 +194,7 @@ async function fetchMarketConfigsBatch(
       if (!m.market_id) continue;
       const low = m.market_id.toLowerCase();
       result.set(low, m);
-      if (marketConfigCache.size < META_CACHE_MAX) {
-        marketConfigCache.set(`${chainId}:${low}`, m);
-      }
+      boundedSet(marketConfigCache, `${chainId}:${low}`, m);
     }
   }
   return result;
@@ -231,9 +233,7 @@ async function resolveTokenSymbols(
         if (sym) {
           const low = addr.toLowerCase();
           out[low] = sym;
-          if (tokenSymbolCache.size < META_CACHE_MAX) {
-            tokenSymbolCache.set(`${chainId}:${low}`, sym);
-          }
+          boundedSet(tokenSymbolCache, `${chainId}:${low}`, sym);
         }
       } catch {
         // Best-effort symbol lookup

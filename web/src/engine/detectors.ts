@@ -62,7 +62,7 @@ function scaleOracle(oraclePrice36Dec: bigint, signedPct: number): bigint {
   return shocked > 1n ? shocked : 1n;
 }
 
-function ratioBigInt(num: bigint, den: bigint): number {
+export function ratioBigInt(num: bigint, den: bigint): number {
   if (den <= 0n) return 0;
   return Number((num * 1_000_000n) / den) / 1_000_000;
 }

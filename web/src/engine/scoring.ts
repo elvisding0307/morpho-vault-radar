@@ -1,4 +1,4 @@
-import { computeHhi, marketLltv, marketUtilization } from "./detectors";
+import { computeHhi, marketLltv, marketUtilization, ratioBigInt } from "./detectors";
 import type {
   DetectorResult,
   DimensionKey,
@@ -85,11 +85,6 @@ export function classifyCollateralTier(symbol: string | undefined | null): 1 | 2
   return COLLATERAL_TIER_BY_SYMBOL[symbol] ?? 3;
 }
 
-function bigIntRatio(num: bigint, den: bigint): number {
-  if (den <= 0n) return 0;
-  return Number((num * 1_000_000n) / den) / 1_000_000;
-}
-
 export function computeVaultScorecard(
   snap: VaultSnapshot,
   results: DetectorResult[],
@@ -119,7 +114,7 @@ export function computeVaultScorecard(
   const liqGap = BigInt(String(cascadeR?.evidence?.liquidity_gap ?? "0"));
   let totalSupplyAll = 0n;
   for (const m of snap.markets) totalSupplyAll += m.totalSupplyAssets;
-  const gapRatio = bigIntRatio(liqGap, totalSupplyAll);
+  const gapRatio = ratioBigInt(liqGap, totalSupplyAll);
   const crashScore = clamp(100 - 150 * cascadeFrac - 80 * gapRatio);
   if (cascadeFrac > 0.02) {
     notesZh.push(
@@ -139,7 +134,7 @@ export function computeVaultScorecard(
       idleTotal += m.totalSupplyAssets - m.totalBorrowAssets;
     }
   }
-  const idleRatio = bigIntRatio(idleTotal, totalSupplyAll);
+  const idleRatio = ratioBigInt(idleTotal, totalSupplyAll);
   const idlePenalty = Math.max(0, (0.12 - idleRatio) / 0.12) * 25;
   const liquidityScore = clamp(100 - 70 * rationed - 45 * breachedFrac - idlePenalty);
   if (rationed > 0.01) {
@@ -162,7 +157,7 @@ export function computeVaultScorecard(
   if (totalSupplyAll > 0n && snap.markets.length > 0) {
     weightedLltv = 0;
     for (const m of snap.markets) {
-      weightedLltv += marketLltv(m) * bigIntRatio(m.totalSupplyAssets, totalSupplyAll);
+      weightedLltv += marketLltv(m) * ratioBigInt(m.totalSupplyAssets, totalSupplyAll);
     }
   }
   const lltvPenalty = Math.max(0, (weightedLltv - 0.88) / 0.1) * 18;
@@ -183,7 +178,7 @@ export function computeVaultScorecard(
     let weightedTierScore = 0;
     let maxMktShare = 0;
     for (const m of snap.markets) {
-      const w = bigIntRatio(m.totalSupplyAssets, totalSupplyAll);
+      const w = ratioBigInt(m.totalSupplyAssets, totalSupplyAll);
       if (w > maxMktShare) maxMktShare = w;
       const sym = symbolMap[m.collateralToken.toLowerCase()];
       const tier = classifyCollateralTier(sym);

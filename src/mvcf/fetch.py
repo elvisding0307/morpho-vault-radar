@@ -737,7 +737,7 @@ def fetch_vault_apy_and_tvl(
         return {"apy": None, "net_apy": None, "tvl_usd": None}
 
 
-# --- Offline fixture loader (used by tests + notebook reproducibility) ---
+# --- Offline fixture loader (used by CLI and offline unit tests) ---
 
 
 def load_fixture(name: str) -> VaultSnapshot:

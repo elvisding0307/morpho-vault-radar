@@ -1,8 +1,9 @@
-.PHONY: install test lint typecheck format cov clean demo demo-html demo-compare all
+.PHONY: all install test cov lint format typecheck web-install web-dev web-build web-preview web-test web-typecheck clean
 
-# Default: full quality gate.
-all: lint typecheck test
+# Default: full quality gate across Python core and pure-frontend web app.
+all: lint typecheck test web-typecheck web-test web-build
 
+# --- Python Core & CLI (src/mvcf) ---
 install:
 	pip install -e ".[dev]"
 
@@ -22,17 +23,25 @@ format:
 typecheck:
 	mypy src/mvcf
 
-# Demo targets - rebuild the committed sample reports under docs/.
-demo:
-	mvcf analyze --fixture steakhouse_usdc_snapshot_demo
+# --- Pure-Frontend Static Web App (web/) ---
+web-install:
+	cd web && npm install
 
-demo-html:
-	mvcf analyze --fixture steakhouse_usdc_snapshot_demo --format html --output docs/demo_report.html
-	mvcf analyze --fixture distressed_single_market_demo --format html --output docs/demo_report_distressed.html
+web-dev:
+	cd web && npm run dev
 
-demo-compare:
-	mvcf compare --fixtures steakhouse_usdc_snapshot_demo,distressed_single_market_demo
+web-build:
+	cd web && npm run build
+
+web-preview:
+	cd web && npm run preview
+
+web-test:
+	cd web && npm test
+
+web-typecheck:
+	cd web && npm run typecheck
 
 clean:
-	rm -rf build dist *.egg-info .pytest_cache .mypy_cache .ruff_cache htmlcov .coverage
-	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+	rm -rf build dist *.egg-info .pytest_cache .mypy_cache .ruff_cache htmlcov .coverage web/dist web/tsconfig.tsbuildinfo
+	find . -type d -name __pycache__ -not -path "./.venv/*" -exec rm -rf {} + 2>/dev/null || true

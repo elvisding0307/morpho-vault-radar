@@ -72,6 +72,7 @@ export function ScatterChart({ title, rows, xLabel, yLabel, onSelectVault }: Pro
           const cx = sx(r.score);
           const cy = sy(r.apyPct);
           const isHov = hoverIdx === i;
+          const placeLeft = cx > width - 220;
           return (
             <g
               key={r.address}
@@ -90,8 +91,9 @@ export function ScatterChart({ title, rows, xLabel, yLabel, onSelectVault }: Pro
                 strokeWidth={2}
               />
               <text
-                x={cx + 10}
+                x={placeLeft ? cx - 10 : cx + 10}
                 y={cy + 3.5}
+                textAnchor={placeLeft ? "end" : "start"}
                 fontSize={11}
                 fontWeight={isHov ? 700 : 500}
                 fill="var(--text-primary)"
@@ -119,7 +121,9 @@ export function ScatterChart({ title, rows, xLabel, yLabel, onSelectVault }: Pro
         {hovered && hoverIdx !== null && (() => {
           const hx = sx(hovered.score);
           const hy = sy(hovered.apyPct);
-          const boxW = 190;
+          const line1 = `${hovered.name} (${hovered.grade})`;
+          const line2 = `Score ${hovered.score.toFixed(1)} · APY ${hovered.apyPct.toFixed(2)}% · $${hovered.tvlM.toFixed(1)}M`;
+          const boxW = Math.min(340, Math.max(210, Math.max(line1.length, line2.length) * 6.8 + 24));
           const boxX = Math.min(width - boxW - 8, Math.max(pad.left, hx - boxW / 2));
           const boxY = Math.max(4, hy - 58);
           return (
@@ -135,10 +139,10 @@ export function ScatterChart({ title, rows, xLabel, yLabel, onSelectVault }: Pro
                 strokeWidth={1.2}
               />
               <text x={boxX + 10} y={boxY + 18} fontSize={11.5} fontWeight={700} fill="#ffffff">
-                {hovered.name} ({hovered.grade})
+                {line1}
               </text>
               <text x={boxX + 10} y={boxY + 36} fontSize={11} fontFamily="var(--font-mono)" fill="#cbd5e1">
-                Score {hovered.score.toFixed(1)} · APY {hovered.apyPct.toFixed(2)}% · ${hovered.tvlM.toFixed(1)}M
+                {line2}
               </text>
             </g>
           );
