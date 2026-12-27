@@ -7,17 +7,14 @@ All scores are transparent, deterministic, and computed strictly from a
 from __future__ import annotations
 
 import math
-import time
 from dataclasses import dataclass
 from typing import Any
 
-import httpx
-
 from mvcf.detectors import DetectorResult
-from mvcf.fetch import MORPHO_API_BASE
+from mvcf.fetch import fetch_vault_apy_and_tvl
 from mvcf.state import VaultSnapshot
 
-# Collateral risk tiers (address -> tier 1/2/3).
+# Collateral risk tiers (symbol -> tier 1/2/3).
 # Tier 1: Blue-chip ETH/BTC/fiat-backed stablecoins/gold/Sky savings
 # Tier 2: Major yield-bearing derivatives / synthetic majors
 # Tier 3: Pendle PTs, newer yield wrappers, RWA tokenized equities/credit, unknown contracts
@@ -36,10 +33,16 @@ COLLATERAL_TIER_BY_SYMBOL: dict[str, int] = {
     "tBTC": 1,
     "USDC": 1,
     "USDT": 1,
+    "USDT0": 1,
+    "USDG": 1,
+    "USDS": 1,
+    "EURC": 1,
     "DAI": 1,
     "sDAI": 1,
     "sUSDS": 1,
     "XAUt": 1,
+    "XAUt0": 1,
+    "PAXG": 1,
     # Tier 2 - Established yield-bearing / synthetic / institutional wrappers
     "USDe": 2,
     "sUSDe": 2,
@@ -47,9 +50,13 @@ COLLATERAL_TIER_BY_SYMBOL: dict[str, int] = {
     "OETH": 2,
     "syrupUSDC": 2,
     "syrupUSDT": 2,
+    "syrupUSDG": 2,
     "steakEURCV": 2,
     "sUSDD": 2,
     "wsrUSD": 2,
+    "JitoSOL": 2,
+    "cbXRP": 2,
+    "cbHYPE": 2,
 }
 
 TIER_BASE_SCORE = {1: 100.0, 2: 78.0, 3: 52.0}
@@ -319,40 +326,8 @@ def compute_vault_scorecard(
 
 
 def fetch_vault_apy_meta(vault_address: str, chain_id: int = 1) -> dict[str, float | None]:
-    """Fetch live APY / netApy / TVL USD metadata from Morpho Blue GraphQL API with retry."""
-    query = """
-    query VaultApy($address: String!, $chainId: Int!) {
-      vaultByAddress(address: $address, chainId: $chainId) {
-        state {
-          apy
-          netApy
-          totalAssetsUsd
-        }
-      }
-    }
-    """
-    for sleep_s in (0.0, 0.8, 2.0, 4.0):
-        if sleep_s > 0:
-            time.sleep(sleep_s)
-        try:
-            resp = httpx.post(
-                MORPHO_API_BASE,
-                json={"query": query, "variables": {"address": vault_address, "chainId": chain_id}},
-                timeout=15.0,
-            )
-            if resp.status_code == 429 or 500 <= resp.status_code < 600:
-                continue
-            resp.raise_for_status()
-            vault = ((resp.json().get("data") or {}).get("vaultByAddress")) or {}
-            st = vault.get("state") or {}
-            return {
-                "apy": float(st["apy"]) if st.get("apy") is not None else None,
-                "net_apy": float(st["netApy"]) if st.get("netApy") is not None else None,
-                "tvl_usd": float(st["totalAssetsUsd"]) if st.get("totalAssetsUsd") is not None else None,
-            }
-        except Exception:  # noqa: BLE001
-            continue
-    return {"apy": None, "net_apy": None, "tvl_usd": None}
+    """Fetch live APY / netApy / TVL USD metadata from Morpho REST v0/v1 API."""
+    return fetch_vault_apy_and_tvl(vault_address, chain_id=chain_id)
 
 
 def build_hexagon_radar_svg(

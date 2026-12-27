@@ -9,7 +9,14 @@ from .detectors import (
     UtilizationInversion,
 )
 from .diff import VaultDiff, diff_snapshots, summarize_diff
-from .fetch import fetch_vault_snapshot, load_fixture, load_history
+from .fetch import (
+    SUPPORTED_CHAINS,
+    fetch_token_symbols,
+    fetch_vault_apy_and_tvl,
+    fetch_vault_snapshot,
+    load_fixture,
+    load_history,
+)
 from .html_report import as_html
 from .report import as_json, as_markdown
 from .runner import run_all_detectors, summarize
@@ -34,6 +41,9 @@ __all__ = [
     "as_markdown",
     "diff_snapshots",
     "summarize_diff",
+    "SUPPORTED_CHAINS",
+    "fetch_token_symbols",
+    "fetch_vault_apy_and_tvl",
     "fetch_vault_snapshot",
     "load_fixture",
     "load_history",

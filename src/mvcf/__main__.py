@@ -51,7 +51,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
     try:
         snap = (
-            fetch_vault_snapshot(args.vault, block=args.block)
+            fetch_vault_snapshot(args.vault, chain_id=args.chain_id, block=args.block)
             if args.vault
             else load_fixture(args.fixture)
         )
@@ -105,7 +105,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         print("error: pass either --vault <addr> or --fixture <name>", file=sys.stderr)
         return 2
     snap = (
-        fetch_vault_snapshot(args.vault, block=args.block)
+        fetch_vault_snapshot(args.vault, chain_id=args.chain_id, block=args.block)
         if args.vault
         else load_fixture(args.fixture)
     )
@@ -147,7 +147,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         return 2
 
     snaps = [load_fixture(f) for f in fixtures] + [
-        fetch_vault_snapshot(v, block=args.block) for v in vaults
+        fetch_vault_snapshot(v, chain_id=args.chain_id, block=args.block) for v in vaults
     ]
     rows = []
     for snap in snaps:
@@ -193,6 +193,12 @@ def build_parser() -> argparse.ArgumentParser:
     # analyze
     a = sub.add_parser("analyze", help="Run all six detectors on a vault")
     a.add_argument("--vault", help="Live MetaMorpho vault address (0x...)")
+    a.add_argument(
+        "--chain-id",
+        type=int,
+        default=1,
+        help="EVM chain ID for live Morpho REST queries (1=Ethereum, 8453=Base, 42161=Arbitrum). Default: 1.",
+    )
     a.add_argument("--fixture", help="Name of a checked-in fixture (data/fixtures/<name>.json)")
     a.add_argument(
         "--block", type=int, default=None, help="Block to pin a live query (default: latest)"
@@ -240,6 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("sweep", help="Sensitivity sweep on one detector parameter")
     s.add_argument("kind", choices=["collateral", "oracle"], help="Which detector to sweep")
     s.add_argument("--vault", help="Live MetaMorpho vault address (0x...)")
+    s.add_argument("--chain-id", type=int, default=1, help="EVM chain ID (1=Ethereum, 8453=Base, 42161=Arbitrum).")
     s.add_argument("--fixture", help="Name of a checked-in fixture")
     s.add_argument("--block", type=int, default=None)
     s.add_argument(
@@ -253,6 +260,7 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("compare", help="Compare risk metrics across multiple vaults")
     c.add_argument("--fixtures", help="Comma-separated fixture names")
     c.add_argument("--vaults", help="Comma-separated vault addresses (live fetch)")
+    c.add_argument("--chain-id", type=int, default=1, help="EVM chain ID (1=Ethereum, 8453=Base, 42161=Arbitrum).")
     c.add_argument("--block", type=int, default=None)
     c.set_defaults(func=_cmd_compare)
 

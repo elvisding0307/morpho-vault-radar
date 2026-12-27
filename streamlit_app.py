@@ -31,142 +31,374 @@ from dashboard_scoring import (  # noqa: E402
     classify_collateral_tier,
     compute_vault_scorecard,
 )
-from mvcf import run_all_detectors  # noqa: E402
+from mvcf import fetch_token_symbols, run_all_detectors  # noqa: E402
 from mvcf.detectors import CollateralCascade, DetectorResult, OracleFreezeReplay  # noqa: E402
 from mvcf.report import humanize_amount  # noqa: E402
 from mvcf.state import VaultSnapshot  # noqa: E402
-from vault_store import (  # noqa: E402
-    BackgroundVaultRefresher,
-    CustomFetchRateLimitError,
+from vault_cache import (  # noqa: E402
+    VaultLRUCache,
     VaultRecord,
-    VaultStore,
     normalize_vault_address,
 )
 
-# Curated Ethereum mainnet (chainId=1) listed MetaMorpho vaults across
-# different curators, base assets, and collateral risk profiles.
-PRESET_VAULTS: list[dict[str, str]] = [
+# Supported EVM networks for Morpho MetaMorpho (V1 & V2) vaults.
+CHAIN_CONFIGS: list[dict[str, Any]] = [
     {
-        "id": "steakhouse_usdc",
-        "name": "Steakhouse USDC",
-        "asset": "USDC",
-        "address": "0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB",
-        "tag_zh": "大盘蓝筹主力",
-        "tag_en": "Blue-chip flagship",
-        "desc_zh": "Steakhouse 管理的以太坊主力 USDC 金库，底层以 wstETH/weETH/WBTC/cbBTC 等主流蓝筹抵押品为主。",
-        "desc_en": "Steakhouse flagship USDC vault primarily backed by blue-chip ETH/BTC collateral markets.",
+        "chain_id": 1,
+        "label_zh": "Ethereum 主网",
+        "label_en": "Ethereum",
+        "slug": "ethereum",
+        "explorer_name": "Etherscan",
+        "explorer_url": "https://etherscan.io/address/{address}",
+        "morpho_url": "https://app.morpho.org/ethereum/vault/{address}",
+        "default_gas_gwei": 30,
     },
     {
-        "id": "gauntlet_usdc_prime",
-        "name": "Gauntlet USDC Prime",
-        "asset": "USDC",
-        "address": "0xdd0f28e19C1780eb6396170735D45153D261490d",
-        "tag_zh": "纯蓝筹稳健",
-        "tag_en": "Conservative blue-chip",
-        "desc_zh": "Gauntlet 偏稳健的 Prime 系列 USDC 金库，集中配置 cbBTC/WBTC/wstETH/WETH 等高流动性抵押品。",
-        "desc_en": "Gauntlet conservative USDC Prime vault focused on liquid ETH and BTC collateral.",
+        "chain_id": 8453,
+        "label_zh": "Base",
+        "label_en": "Base",
+        "slug": "base",
+        "explorer_name": "Basescan",
+        "explorer_url": "https://basescan.org/address/{address}",
+        "morpho_url": "https://app.morpho.org/base/vault/{address}",
+        "default_gas_gwei": 1,
     },
     {
-        "id": "gauntlet_usdc_core",
-        "name": "Gauntlet USDC Core",
-        "asset": "USDC",
-        "address": "0x8eB67A509616cd6A7c1B3c8C21D48FF57df3d458",
-        "tag_zh": "高息生息币 / Pendle PT 套娃",
-        "tag_en": "Higher-yield / PT & yield-bearing",
-        "desc_zh": "Gauntlet Core 系列 USDC 金库，收益明显高于 Prime，底层包含 syrupUSDC、reUSD、Pendle PT 等高息嵌套资产。",
-        "desc_en": "Higher-yield USDC vault allocating to yield-bearing credit assets and Pendle PT markets.",
-    },
-    {
-        "id": "gauntlet_usdc_rwa",
-        "name": "Gauntlet USDC RWA",
-        "asset": "USDC",
-        "address": "0xA8875aaeBc4f830524e35d57F9772FfAcbdD6C45",
-        "tag_zh": "高息 RWA / 链上美股信贷",
-        "tag_en": "High-yield RWA & equities",
-        "desc_zh": "主打 RWA 与机构信贷抵押品的高息 USDC 金库，底层包含 SPYon/QQQon（链上美股 ETF）及机构信贷凭证。",
-        "desc_en": "RWA-oriented USDC vault backed by tokenized equity ETFs (SPYon/QQQon) and credit markets.",
-    },
-    {
-        "id": "smokehouse_usdc",
-        "name": "Smokehouse USDC",
-        "asset": "USDC",
-        "address": "0xBEeFFF209270748ddd194831b3fa287a5386f5bC",
-        "tag_zh": "多元高息（含链上股票/信贷）",
-        "tag_en": "Diversified higher-yield",
-        "desc_zh": "Steakhouse 旗下偏积极的 Smokehouse 系列 USDC 金库，横跨 15+ 市场（含 weETH、TSLAon、机构信贷等）。",
-        "desc_en": "More opportunistic USDC vault spanning 15+ markets including weETH, TSLAon, and credit.",
-    },
-    {
-        "id": "yearn_og_usdc",
-        "name": "Yearn OG USDC",
-        "asset": "USDC",
-        "address": "0xF9bdDd4A9b3A45f980e11fDDE96e16364dDBEc49",
-        "tag_zh": "多协议收益币嵌套",
-        "tag_en": "Multi-protocol yield wrappers",
-        "desc_zh": "Yearn 管理的 USDC 金库，底层配置 USD3、siUSD、Pendle PT-siUSD、OETH 等多协议生息资产。",
-        "desc_en": "Yearn-curated USDC vault allocating across USD3, siUSD, Pendle PT-siUSD, and OETH markets.",
-    },
-    {
-        "id": "steakhouse_usdt",
-        "name": "Steakhouse USDT",
-        "asset": "USDT",
-        "address": "0xbEef047a543E45807105E51A8BBEFCc5950fcfBa",
-        "tag_zh": "大盘 USDT（含黄金代币 XAUt）",
-        "tag_en": "Flagship USDT (incl. XAUt)",
-        "desc_zh": "以太坊体量最大的 USDT 金库之一，底层包含黄金代币 XAUt、WBTC、cbBTC、wstETH、sUSDS 等。",
-        "desc_en": "Large Steakhouse USDT vault backed by XAUt (gold), WBTC, cbBTC, wstETH, and sUSDS.",
-    },
-    {
-        "id": "smokehouse_usdt",
-        "name": "Smokehouse USDT",
-        "asset": "USDT",
-        "address": "0xA0804346780b4c2e3bE118ac957D1DB82F9d7484",
-        "tag_zh": "多市场 USDT（含 sUSDe/reUSD）",
-        "tag_en": "Multi-market USDT",
-        "desc_zh": "覆盖 15+ 底层市场的 USDT 金库，包含 reUSD、sUSDe、sUSDS、weETH、cbBTC 等多种稳定币与衍生抵押物。",
-        "desc_en": "Diversified USDT vault across 15+ markets including reUSD, sUSDe, sUSDS, and weETH.",
-    },
-    {
-        "id": "gauntlet_usdt_frontier",
-        "name": "Gauntlet USDT Frontier",
-        "asset": "USDT",
-        "address": "0x79FD640000F8563A866322483524a4b48f1Ed702",
-        "tag_zh": "前沿策略 / 多 Pendle PT",
-        "tag_en": "Frontier / Pendle PT heavy",
-        "desc_zh": "Gauntlet Frontier 系列 USDT 金库，大量配置 Pendle 固定收益 PT（PT-sUSDD、PT-reUSD 等）与新型生息币。",
-        "desc_en": "Frontier USDT strategy heavily allocating into Pendle PT tokens and newer yield-bearing assets.",
-    },
-    {
-        "id": "steakhouse_eth",
-        "name": "Steakhouse ETH",
-        "asset": "WETH",
-        "address": "0xBEEf050ecd6a16c4e7bfFbB52Ebba7846C4b8cD4",
-        "tag_zh": "ETH 本位蓝筹",
-        "tag_en": "ETH-denominated blue-chip",
-        "desc_zh": "Steakhouse 管理的 WETH 本位金库，主要借给 wstETH、WBTC、cbBTC 抵押市场。",
-        "desc_en": "Steakhouse WETH vault supplying to wstETH, WBTC, and cbBTC collateral markets.",
-    },
-    {
-        "id": "gauntlet_weth_prime",
-        "name": "Gauntlet WETH Prime",
-        "asset": "WETH",
-        "address": "0x2371e134e3455e0593363cBF89d3b6cf53740618",
-        "tag_zh": "ETH 本位 Prime",
-        "tag_en": "WETH Prime",
-        "desc_zh": "Gauntlet WETH Prime 金库，配置 wstETH、weETH、WBTC、cbBTC 等主流资产。",
-        "desc_en": "Gauntlet WETH Prime vault focused on LSTs (wstETH/weETH) and BTC wrappers.",
-    },
-    {
-        "id": "gauntlet_dai_core",
-        "name": "Gauntlet DAI Core",
-        "asset": "DAI",
-        "address": "0x500331c9fF24D9d11aee6B07734Aa72343EA74a5",
-        "tag_zh": "DAI + Ethena (USDe/sUSDe)",
-        "tag_en": "DAI + Ethena ecosystem",
-        "desc_zh": "Gauntlet DAI Core 金库，底层深度配置 USDe、sUSDe、sDAI 及相关 Pendle PT 市场。",
-        "desc_en": "Gauntlet DAI vault with significant exposure to USDe, sUSDe, sDAI, and Pendle PT markets.",
+        "chain_id": 42161,
+        "label_zh": "Arbitrum One",
+        "label_en": "Arbitrum One",
+        "slug": "arbitrum",
+        "explorer_name": "Arbiscan",
+        "explorer_url": "https://arbiscan.io/address/{address}",
+        "morpho_url": "https://app.morpho.org/arbitrum/vault/{address}",
+        "default_gas_gwei": 1,
     },
 ]
+CHAIN_BY_ID: dict[int, dict[str, Any]] = {c["chain_id"]: c for c in CHAIN_CONFIGS}
+
+# Curated Morpho MetaMorpho (V1 & V2) vaults per chain across curators,
+# base assets, and collateral risk profiles.
+PRESET_VAULTS_BY_CHAIN: dict[int, list[dict[str, str]]] = {
+    1: [
+        {
+            "id": "steakhouse_usdc",
+            "name": "Steakhouse USDC",
+            "asset": "USDC",
+            "address": "0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB",
+            "tag_zh": "大盘蓝筹主力",
+            "tag_en": "Blue-chip flagship",
+            "desc_zh": "Steakhouse 管理的以太坊主力 USDC 金库，底层以 wstETH/weETH/WBTC/cbBTC 等主流蓝筹抵押品为主。",
+            "desc_en": "Steakhouse flagship USDC vault primarily backed by blue-chip ETH/BTC collateral markets.",
+        },
+        {
+            "id": "gauntlet_usdc_prime",
+            "name": "Gauntlet USDC Prime",
+            "asset": "USDC",
+            "address": "0xdd0f28e19C1780eb6396170735D45153D261490d",
+            "tag_zh": "纯蓝筹稳健",
+            "tag_en": "Conservative blue-chip",
+            "desc_zh": "Gauntlet 偏稳健的 Prime 系列 USDC 金库，集中配置 cbBTC/WBTC/wstETH/WETH 等高流动性抵押品。",
+            "desc_en": "Gauntlet conservative USDC Prime vault focused on liquid ETH and BTC collateral.",
+        },
+        {
+            "id": "gauntlet_usdc_core",
+            "name": "Gauntlet USDC Core",
+            "asset": "USDC",
+            "address": "0x8eB67A509616cd6A7c1B3c8C21D48FF57df3d458",
+            "tag_zh": "高息生息币 / Pendle PT 套娃",
+            "tag_en": "Higher-yield / PT & yield-bearing",
+            "desc_zh": "Gauntlet Core 系列 USDC 金库，收益明显高于 Prime，底层包含 syrupUSDC、reUSD、Pendle PT 等高息嵌套资产。",
+            "desc_en": "Higher-yield USDC vault allocating to yield-bearing credit assets and Pendle PT markets.",
+        },
+        {
+            "id": "gauntlet_usdc_rwa",
+            "name": "Gauntlet USDC RWA",
+            "asset": "USDC",
+            "address": "0xA8875aaeBc4f830524e35d57F9772FfAcbdD6C45",
+            "tag_zh": "高息 RWA / 链上美股信贷",
+            "tag_en": "High-yield RWA & equities",
+            "desc_zh": "主打 RWA 与机构信贷抵押品的高息 USDC 金库，底层包含 SPYon/QQQon（链上美股 ETF）及机构信贷凭证。",
+            "desc_en": "RWA-oriented USDC vault backed by tokenized equity ETFs (SPYon/QQQon) and credit markets.",
+        },
+        {
+            "id": "smokehouse_usdc",
+            "name": "Smokehouse USDC",
+            "asset": "USDC",
+            "address": "0xBEeFFF209270748ddd194831b3fa287a5386f5bC",
+            "tag_zh": "多元高息（含链上股票/信贷）",
+            "tag_en": "Diversified higher-yield",
+            "desc_zh": "Steakhouse 旗下偏积极的 Smokehouse 系列 USDC 金库，横跨 15+ 市场（含 weETH、TSLAon、机构信贷等）。",
+            "desc_en": "More opportunistic USDC vault spanning 15+ markets including weETH, TSLAon, and credit.",
+        },
+        {
+            "id": "yearn_og_usdc",
+            "name": "Yearn OG USDC",
+            "asset": "USDC",
+            "address": "0xF9bdDd4A9b3A45f980e11fDDE96e16364dDBEc49",
+            "tag_zh": "多协议收益币嵌套",
+            "tag_en": "Multi-protocol yield wrappers",
+            "desc_zh": "Yearn 管理的 USDC 金库，底层配置 USD3、siUSD、Pendle PT-siUSD、OETH 等多协议生息资产。",
+            "desc_en": "Yearn-curated USDC vault allocating across USD3, siUSD, Pendle PT-siUSD, and OETH markets.",
+        },
+        {
+            "id": "steakhouse_usdt",
+            "name": "Steakhouse USDT",
+            "asset": "USDT",
+            "address": "0xbEef047a543E45807105E51A8BBEFCc5950fcfBa",
+            "tag_zh": "大盘 USDT（含黄金代币 XAUt）",
+            "tag_en": "Flagship USDT (incl. XAUt)",
+            "desc_zh": "以太坊体量最大的 USDT 金库之一，底层包含黄金代币 XAUt、WBTC、cbBTC、wstETH、sUSDS 等。",
+            "desc_en": "Large Steakhouse USDT vault backed by XAUt (gold), WBTC, cbBTC, wstETH, and sUSDS.",
+        },
+        {
+            "id": "smokehouse_usdt",
+            "name": "Smokehouse USDT",
+            "asset": "USDT",
+            "address": "0xA0804346780b4c2e3bE118ac957D1DB82F9d7484",
+            "tag_zh": "多市场 USDT（含 sUSDe/reUSD）",
+            "tag_en": "Multi-market USDT",
+            "desc_zh": "覆盖 15+ 底层市场的 USDT 金库，包含 reUSD、sUSDe、sUSDS、weETH、cbBTC 等多种稳定币与衍生抵押物。",
+            "desc_en": "Diversified USDT vault across 15+ markets including reUSD, sUSDe, sUSDS, and weETH.",
+        },
+        {
+            "id": "gauntlet_usdt_frontier",
+            "name": "Gauntlet USDT Frontier",
+            "asset": "USDT",
+            "address": "0x79FD640000F8563A866322483524a4b48f1Ed702",
+            "tag_zh": "前沿策略 / 多 Pendle PT",
+            "tag_en": "Frontier / Pendle PT heavy",
+            "desc_zh": "Gauntlet Frontier 系列 USDT 金库，大量配置 Pendle 固定收益 PT（PT-sUSDD、PT-reUSD 等）与新型生息币。",
+            "desc_en": "Frontier USDT strategy heavily allocating into Pendle PT tokens and newer yield-bearing assets.",
+        },
+        {
+            "id": "steakhouse_eth",
+            "name": "Steakhouse ETH",
+            "asset": "WETH",
+            "address": "0xBEEf050ecd6a16c4e7bfFbB52Ebba7846C4b8cD4",
+            "tag_zh": "ETH 本位蓝筹",
+            "tag_en": "ETH-denominated blue-chip",
+            "desc_zh": "Steakhouse 管理的 WETH 本位金库，主要借给 wstETH、WBTC、cbBTC 抵押市场。",
+            "desc_en": "Steakhouse WETH vault supplying to wstETH, WBTC, and cbBTC collateral markets.",
+        },
+        {
+            "id": "gauntlet_weth_prime",
+            "name": "Gauntlet WETH Prime",
+            "asset": "WETH",
+            "address": "0x2371e134e3455e0593363cBF89d3b6cf53740618",
+            "tag_zh": "ETH 本位 Prime",
+            "tag_en": "WETH Prime",
+            "desc_zh": "Gauntlet WETH Prime 金库，配置 wstETH、weETH、WBTC、cbBTC 等主流资产。",
+            "desc_en": "Gauntlet WETH Prime vault focused on LSTs (wstETH/weETH) and BTC wrappers.",
+        },
+        {
+            "id": "gauntlet_dai_core",
+            "name": "Gauntlet DAI Core",
+            "asset": "DAI",
+            "address": "0x500331c9fF24D9d11aee6B07734Aa72343EA74a5",
+            "tag_zh": "DAI + Ethena (USDe/sUSDe)",
+            "tag_en": "DAI + Ethena ecosystem",
+            "desc_zh": "Gauntlet DAI Core 金库，底层深度配置 USDe、sUSDe、sDAI 及相关 Pendle PT 市场。",
+            "desc_en": "Gauntlet DAI vault with significant exposure to USDe, sUSDe, sDAI, and Pendle PT markets.",
+        },
+    ],
+    8453: [
+        {
+            "id": "base_steakhouse_hy_usdc_v2",
+            "name": "Steakhouse High Yield USDC (V2)",
+            "asset": "USDC",
+            "address": "0xbeeff2490FEffa212faC2f6553682C219E6a8845",
+            "tag_zh": "Base 最大体量 / 多元高息",
+            "tag_en": "Base flagship / diversified high-yield",
+            "desc_zh": "Base 链上规模最大的 Steakhouse V2 高息 USDC 金库，横跨 cbBTC、cbETH、PAXG、USDe/sUSDe、JitoSOL 及机构信贷市场。",
+            "desc_en": "Largest Base Steakhouse V2 USDC vault spanning cbBTC, cbETH, PAXG, USDe/sUSDe, JitoSOL, and credit markets.",
+        },
+        {
+            "id": "base_steakhouse_prime_usdc_v2",
+            "name": "Steakhouse Prime USDC (V2)",
+            "asset": "USDC",
+            "address": "0xbeef0e0834849aCC03f0089F01f4F1Eeb06873C9",
+            "tag_zh": "Base 纯蓝筹主力 (V2)",
+            "tag_en": "Base blue-chip flagship (V2)",
+            "desc_zh": "Steakhouse Base V2 Prime 系列 USDC 金库，聚焦 WETH、wstETH、cbETH、cbBTC 等高流动性蓝筹抵押品。",
+            "desc_en": "Steakhouse Base V2 Prime USDC vault focused on WETH, wstETH, cbETH, and cbBTC collateral.",
+        },
+        {
+            "id": "base_gauntlet_usdc_prime_v1",
+            "name": "Gauntlet USDC Prime (V1)",
+            "asset": "USDC",
+            "address": "0xeE8F4eC5672F09119b96Ab6fB59C27E1b7e44b61",
+            "tag_zh": "Base 经典蓝筹 (V1)",
+            "tag_en": "Base blue-chip V1",
+            "desc_zh": "Gauntlet 在 Base 链上长期运行的主力 V1 USDC 金库，底层以 cbBTC、WETH、wstETH、cbETH 为主。",
+            "desc_en": "Gauntlet flagship V1 USDC vault on Base backed by cbBTC, WETH, wstETH, and cbETH.",
+        },
+        {
+            "id": "base_gauntlet_usdc_prime_v2",
+            "name": "Gauntlet USDC Prime (V2)",
+            "asset": "USDC",
+            "address": "0x050cE30b927Da55177A4914EC73480238BAD56f0",
+            "tag_zh": "Gauntlet V2 蓝筹",
+            "tag_en": "Gauntlet V2 blue-chip",
+            "desc_zh": "Gauntlet Base V2 Prime 金库，面向主流 ETH/BTC 抵押市场提供稳健 USDC 流动性。",
+            "desc_en": "Gauntlet Base V2 Prime vault supplying USDC to core ETH and BTC collateral markets.",
+        },
+        {
+            "id": "base_steakhouse_usdc_v1",
+            "name": "Steakhouse USDC (V1)",
+            "asset": "USDC",
+            "address": "0xbeeF010f9cb27031ad51e3333f9aF9C6B1228183",
+            "tag_zh": "Steakhouse V1 蓝筹",
+            "tag_en": "Steakhouse V1 blue-chip",
+            "desc_zh": "Steakhouse Base 经典 V1 USDC 金库，底层配置 cbBTC、WETH、cbETH、wstETH 等主流市场。",
+            "desc_en": "Classic Steakhouse V1 USDC vault on Base allocating to cbBTC, WETH, cbETH, and wstETH.",
+        },
+        {
+            "id": "base_spark_usdc",
+            "name": "Spark USDC Vault",
+            "asset": "USDC",
+            "address": "0x7BfA7C4f149E7415b73bdeDfe609237e29CBF34A",
+            "tag_zh": "Spark 生态 USDC",
+            "tag_en": "Spark ecosystem USDC",
+            "desc_zh": "Spark（Sky 生态）在 Base 上管理的 Morpho USDC 金库，偏重蓝筹加密资产抵押市场。",
+            "desc_en": "Spark-curated Morpho USDC vault on Base allocating to liquid crypto collateral markets.",
+        },
+        {
+            "id": "base_moonwell_eth",
+            "name": "Moonwell Flagship ETH",
+            "asset": "WETH",
+            "address": "0xa0E430870c4604CcfC7B38Ca7845B1FF653D0ff1",
+            "tag_zh": "Base ETH 本位旗舰",
+            "tag_en": "Base WETH flagship",
+            "desc_zh": "Moonwell 管理的 Base WETH 旗舰金库，底层覆盖 wstETH、cbETH、weETH、rETH、cbBTC 与 USDC。",
+            "desc_en": "Moonwell flagship WETH vault on Base backed by wstETH, cbETH, weETH, rETH, cbBTC, and USDC.",
+        },
+        {
+            "id": "base_moonwell_usdc",
+            "name": "Moonwell Flagship USDC",
+            "asset": "USDC",
+            "address": "0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca",
+            "tag_zh": "Moonwell USDC 旗舰",
+            "tag_en": "Moonwell USDC flagship",
+            "desc_zh": "Moonwell 管理的 Base 旗舰 USDC 金库，聚焦 Base 生态高流动性抵押资产。",
+            "desc_en": "Moonwell flagship USDC vault on Base targeting liquid Base ecosystem collateral.",
+        },
+        {
+            "id": "base_steakhouse_eurc",
+            "name": "Steakhouse EURC",
+            "asset": "EURC",
+            "address": "0xBeEF086b8807Dc5E5A1740C5E3a7C4c366eA6ab5",
+            "tag_zh": "欧元稳定币 EURC",
+            "tag_en": "Euro stablecoin EURC",
+            "desc_zh": "Steakhouse 在 Base 链上管理的欧元稳定币 EURC 金库。",
+            "desc_en": "Steakhouse EURC vault on Base providing euro-denominated lending liquidity.",
+        },
+        {
+            "id": "base_moonwell_cbbtc",
+            "name": "Moonwell Frontier cbBTC",
+            "asset": "cbBTC",
+            "address": "0x543257eF2161176D7C8cD90BA65C2d4CaEF5a796",
+            "tag_zh": "BTC 本位 (cbBTC)",
+            "tag_en": "BTC-denominated (cbBTC)",
+            "desc_zh": "Moonwell 管理的 Base cbBTC 本位金库，面向比特币本位生息需求。",
+            "desc_en": "Moonwell cbBTC-denominated vault on Base.",
+        },
+    ],
+    42161: [
+        {
+            "id": "arb_gauntlet_usdg_v2",
+            "name": "Gauntlet USDG Premium (V2)",
+            "asset": "USDG",
+            "address": "0x390c1bb01F3F627144a40617e287d4cE3D5aBCfa",
+            "tag_zh": "Arbitrum 最大体量 USDG",
+            "tag_en": "Arbitrum flagship USDG",
+            "desc_zh": "Arbitrum 上体量领先的 Gauntlet V2 USDG 金库，底层配置 syrupUSDG 与 GLV 市场。",
+            "desc_en": "Leading Arbitrum Gauntlet V2 USDG vault allocating to syrupUSDG and GLV markets.",
+        },
+        {
+            "id": "arb_steakhouse_usdg_v2",
+            "name": "Steakhouse USDG Pro (V2)",
+            "asset": "USDG",
+            "address": "0xbeeFf72B77e7584a450E887125F25E8D8819016a",
+            "tag_zh": "Steakhouse USDG 大盘",
+            "tag_en": "Steakhouse USDG Pro",
+            "desc_zh": "Steakhouse 在 Arbitrum 上管理的大体量 V2 USDG 金库，主要配置 syrupUSDG 市场。",
+            "desc_en": "Large Steakhouse V2 USDG vault on Arbitrum allocating primarily to syrupUSDG.",
+        },
+        {
+            "id": "arb_bitget_steakhouse_usdt_v2",
+            "name": "Bitget x Steakhouse USDT (V2)",
+            "asset": "USDT0",
+            "address": "0xbeeff77CE5C059445714E6A3490E273fE7F2492F",
+            "tag_zh": "多市场 USDT0（含黄金/PT）",
+            "tag_en": "Multi-market USDT0",
+            "desc_zh": "Arbitrum 链上横跨 10+ 市场的 USDT0 金库，底层包含 WBTC、WETH、wstETH、XAUt0、syrupUSDC 及 Pendle PT。",
+            "desc_en": "Diversified Arbitrum USDT0 V2 vault across WBTC, WETH, wstETH, XAUt0, syrupUSDC, and Pendle PTs.",
+        },
+        {
+            "id": "arb_gauntlet_usdc_prime_v2",
+            "name": "Gauntlet USDC Prime (V2)",
+            "asset": "USDC",
+            "address": "0x610D151aE40662AE148cdBaaE1Ea5904b6AFAE78",
+            "tag_zh": "Arbitrum 蓝筹 USDC (V2)",
+            "tag_en": "Arbitrum blue-chip USDC (V2)",
+            "desc_zh": "Gauntlet Arbitrum V2 Prime USDC 金库，集中配置 WBTC、WETH、wstETH、sUSDS 等核心资产。",
+            "desc_en": "Gauntlet Arbitrum V2 Prime USDC vault focused on WBTC, WETH, wstETH, and sUSDS.",
+        },
+        {
+            "id": "arb_bitget_steakhouse_usdc_v2",
+            "name": "Bitget x Steakhouse USDC (V2)",
+            "asset": "USDC",
+            "address": "0xbeeff1D5dE8F79ff37a151681100B039661da518",
+            "tag_zh": "多市场高息 USDC (V2)",
+            "tag_en": "Diversified USDC (V2)",
+            "desc_zh": "Steakhouse 管理的 Arbitrum 多市场 USDC 金库，覆盖 WBTC、WETH、XAUt0、syrupUSDC、siUSD、PT-USDai 等。",
+            "desc_en": "Steakhouse diversified Arbitrum USDC V2 vault across blue-chip, gold, and yield wrappers.",
+        },
+        {
+            "id": "arb_steakhouse_hy_usdc_v1",
+            "name": "Steakhouse High Yield USDC (V1)",
+            "asset": "USDC",
+            "address": "0x5c0C306Aaa9F877de636f4d5822cA9F2E81563BA",
+            "tag_zh": "Steakhouse V1 多元 USDC",
+            "tag_en": "Steakhouse V1 USDC",
+            "desc_zh": "Steakhouse 在 Arbitrum 上的 V1 USDC 金库，配置 WBTC、WETH、wstETH、weETH、XAUt0、sUSDS、syrupUSDC。",
+            "desc_en": "Steakhouse Arbitrum V1 USDC vault backed by WBTC, WETH, wstETH, weETH, XAUt0, sUSDS, and syrupUSDC.",
+        },
+        {
+            "id": "arb_gauntlet_usdc_prime_v1",
+            "name": "Gauntlet USDC Prime (V1)",
+            "asset": "USDC",
+            "address": "0x7c574174DA4b2be3f705c6244B4BfA0815a8B3Ed",
+            "tag_zh": "Gauntlet V1 稳健蓝筹",
+            "tag_en": "Gauntlet V1 blue-chip",
+            "desc_zh": "Gauntlet 在 Arbitrum 上的经典 V1 Prime USDC 金库，主打低波动蓝筹抵押市场。",
+            "desc_en": "Gauntlet conservative V1 USDC Prime vault on Arbitrum.",
+        },
+        {
+            "id": "arb_hyperithm_usdc_v1",
+            "name": "Hyperithm USDC Apex (V1)",
+            "asset": "USDC",
+            "address": "0x4B6F1C9E5d470b97181786b26da0d0945A7cf027",
+            "tag_zh": "Hyperithm 策略金库",
+            "tag_en": "Hyperithm curated USDC",
+            "desc_zh": "Hyperithm 在 Arbitrum 上管理的 V1 USDC 金库。",
+            "desc_en": "Hyperithm-curated V1 USDC vault on Arbitrum.",
+        },
+        {
+            "id": "arb_gauntlet_usdc_core_v1",
+            "name": "Gauntlet USDC Core (V1)",
+            "asset": "USDC",
+            "address": "0x7e97fa6893871A2751B5fE961978DCCb2c201E65",
+            "tag_zh": "Gauntlet V1 Core 进取",
+            "tag_en": "Gauntlet V1 Core",
+            "desc_zh": "Gauntlet 在 Arbitrum 上的 V1 Core 系列 USDC 金库，收益定位高于 Prime。",
+            "desc_en": "Gauntlet Arbitrum V1 Core USDC vault with higher-yield market exposure.",
+        },
+    ],
+}
+
+# Backward-compatible Ethereum preset list alias.
+PRESET_VAULTS: list[dict[str, str]] = PRESET_VAULTS_BY_CHAIN[1]
 
 # Well-known Ethereum mainnet collateral token symbols for display convenience.
 KNOWN_COLLATERAL_SYMBOLS: dict[str, str] = {
@@ -227,22 +459,23 @@ KNOWN_COLLATERAL_SYMBOLS: dict[str, str] = {
 
 TEXT: dict[str, dict[str, str]] = {
     "zh": {
-        "page_title": "Morpho 金库风险穿透与六维评分",
+        "page_title": "Morpho 多链金库风险穿透与六维评分",
         "title": "Morpho MetaMorpho — 抵押物穿透与六维风险评分看板",
         "caption": (
-            "基于以太坊主网 Morpho 金库实时快照运行纯函数压力测试与白盒六维评分（只读、零私钥风险）。"
-            "在左侧栏按金库名称切换并调节冲击参数，六边形雷达图与分数将实时重算。"
+            "支持 Ethereum、Base 与 Arbitrum One 链上 Morpho 金库（V1 / V2），运行纯函数压力测试与白盒六维评分（只读、零私钥风险）。"
+            "在左侧栏切换网络、金库并调节冲击参数，六边形雷达图与分数将实时重算。"
         ),
         "tab_single": "单金库深度体检",
-        "tab_compare": "12 大主网金库横向对比榜",
-        "source_header": "以太坊主网金库",
+        "tab_compare": "{chain} 预置金库横向对比榜 ({n})",
+        "source_header": "网络与金库",
+        "chain_select_label": "选择网络",
+        "chain_select_help": "切换要分析的链（支持 Ethereum 主网、Base 与 Arbitrum One）。",
         "vault_select_label": "选择金库",
-        "vault_select_help": "已内置 12 个以太坊主网代表性 Morpho 金库，按名称切换即可直接分析；也可选最后一项手动粘贴任意合约地址。",
+        "vault_select_help": "已内置当前链上代表性 Morpho 金库（含 V1 / V2），按名称切换即可分析；也可选最后一项手动粘贴任意合约地址。",
         "vault_custom_option": "自定义合约地址 (手动输入 0x...)",
         "vault_addr_label": "自定义金库合约地址 (0x...)",
-        "vault_addr_help": "输入任意以太坊主网 MetaMorpho 金库地址。",
-        "invalid_addr": "请输入合法的以太坊合约地址（以 0x 开头的 40 位十六进制字符）。",
-        "custom_rate_limited": "查询过于频繁，请稍后再试。",
+        "vault_addr_help": "输入当前所选链上任意 MetaMorpho V1 或 V2 金库合约地址。",
+        "invalid_addr": "请输入合法的 EVM 合约地址（以 0x 开头的 40 位十六进制字符）。",
         "sync_pending": "--",
         "vault_synced_at": "数据更新时间",
         "current_vault_prefix": "当前分析金库",
@@ -303,11 +536,11 @@ TEXT: dict[str, dict[str, str]] = {
         "findings_header": "各检测器详细诊断",
         "raw_evidence": "查看原始证据字段 (JSON)",
         "compare_intro": (
-            "点击下方按钮，一次性拉取全部 12 个以太坊主网预置金库的最新状态，按当前左侧栏的压力参数统一打分，"
+            "点击下方按钮，按当前左侧栏的压力参数统一打分对比 **{chain}** 链上全部 {n} 个预置金库，"
             "帮你直观对比「安全分 vs 实时 APY」的性价比。"
         ),
-        "compare_btn": "一键拉取并对比全部 12 个主网金库",
-        "compare_loading": "正在批量拉取主网金库快照并计算六维分数...",
+        "compare_btn": "对比 {chain} 全部 {n} 个预置金库",
+        "compare_loading": "正在加载 {chain} 金库数据并计算六维分数...",
         "compare_scatter_title": "性价比象限图：综合安全分 vs 实时 APY（越往右上角越优）",
         "compare_col_name": "金库名称",
         "compare_col_asset": "存款币种",
@@ -319,22 +552,23 @@ TEXT: dict[str, dict[str, str]] = {
         "footer": "基于开源项目 [morpho-vault-counterfactuals](https://github.com/mkzung/morpho-vault-counterfactuals) 构建（已扩展白盒六维评分与六边形雷达图）。",
     },
     "en": {
-        "page_title": "Morpho Vault Counterfactuals",
+        "page_title": "Morpho Vault Radar (Multi-Chain)",
         "title": "Morpho MetaMorpho - Collateral Look-Through & 6D Risk Scorecard",
         "caption": (
             "Pure-function counterfactual detectors + white-box 6-dimension risk scoring "
-            "on live Ethereum mainnet Morpho vaults. Adjust parameters in the sidebar."
+            "for Morpho V1 & V2 vaults on Ethereum, Base, and Arbitrum One. Adjust parameters in the sidebar."
         ),
         "tab_single": "Single Vault Analysis",
-        "tab_compare": "12-Vault Leaderboard",
-        "source_header": "Ethereum Mainnet Vault",
+        "tab_compare": "{chain} Leaderboard ({n})",
+        "source_header": "Network & Vault",
+        "chain_select_label": "Network",
+        "chain_select_help": "Select chain (Ethereum, Base, or Arbitrum One).",
         "vault_select_label": "Select Vault",
-        "vault_select_help": "12 curated Ethereum mainnet MetaMorpho vaults pre-configured by name, or choose custom address.",
+        "vault_select_help": "Curated Morpho V1 & V2 vaults on the selected chain, or choose custom address.",
         "vault_custom_option": "Custom vault address (0x...)",
         "vault_addr_label": "Custom vault address (0x...)",
-        "vault_addr_help": "Paste any Ethereum mainnet MetaMorpho vault address.",
-        "invalid_addr": "Please enter a valid Ethereum contract address (0x followed by 40 hex characters).",
-        "custom_rate_limited": "Too many requests. Please try again shortly.",
+        "vault_addr_help": "Paste any MetaMorpho V1 or V2 vault address on the selected chain.",
+        "invalid_addr": "Please enter a valid EVM contract address (0x followed by 40 hex characters).",
         "sync_pending": "--",
         "vault_synced_at": "Updated",
         "current_vault_prefix": "Active vault",
@@ -393,11 +627,11 @@ TEXT: dict[str, dict[str, str]] = {
         "findings_header": "Per-detector findings",
         "raw_evidence": "Raw evidence (JSON)",
         "compare_intro": (
-            "Fetch all 12 curated Ethereum mainnet vaults and score them under the current "
-            "sidebar stress parameters to compare Safety Score vs Live APY."
+            "Score all {n} curated **{chain}** vaults under the current sidebar stress "
+            "parameters to compare Safety Score vs Live APY."
         ),
-        "compare_btn": "Fetch & Compare All 12 Mainnet Vaults",
-        "compare_loading": "Fetching live mainnet vault snapshots and computing 6D scores...",
+        "compare_btn": "Compare All {n} {chain} Vaults",
+        "compare_loading": "Loading {chain} vaults and computing 6D scores...",
         "compare_scatter_title": "Risk-Adjusted Yield: Safety Score vs Live APY (top-right is better)",
         "compare_col_name": "Vault",
         "compare_col_asset": "Asset",
@@ -421,28 +655,33 @@ DETECTOR_LABELS_ZH: dict[str, str] = {
 
 
 @st.cache_resource
-def _get_vault_backend() -> tuple[VaultStore, BackgroundVaultRefresher]:
-    """Singleton SQLite store + silent daemon background refresher for the process."""
-    store = VaultStore()
-    refresher = BackgroundVaultRefresher(
-        store=store,
-        preset_addresses=[v["address"] for v in PRESET_VAULTS],
-        symbol_map=KNOWN_COLLATERAL_SYMBOLS,
-        interval_seconds=300,
-        stagger_seconds=1.5,
-        custom_rate_limit_per_min=3,
-    )
-    refresher.start()
-    return store, refresher
+def _get_vault_cache() -> VaultLRUCache:
+    """Process-wide 15-minute in-memory TTL + LRU vault cache (max 64 entries)."""
+    return VaultLRUCache(ttl_seconds=900.0, max_entries=64)
 
 
-def _load_vault_record(vault_address: str) -> VaultRecord:
-    """Load vault record from SQLite (using VaultStore's built-in memory cache)."""
-    _, refresher = _get_vault_backend()
+def _load_vault_record(vault_address: str, *, chain_id: int = 1) -> VaultRecord:
+    """Load vault record from the 15-minute LRU cache or fetch on demand."""
+    cache = _get_vault_cache()
     norm = normalize_vault_address(vault_address)
     if norm is None:
-        raise ValueError(f"Invalid Ethereum address: {vault_address}")
-    return refresher.get_or_fetch(norm)
+        raise ValueError(f"Invalid EVM address: {vault_address}")
+    return cache.get_or_fetch(norm, chain_id=chain_id)
+
+
+def _get_symbol_map_for_snapshot(chain_id: int, snap: VaultSnapshot) -> dict[str, str]:
+    """Return `{lowercase_address: symbol}` for a chain using in-memory token metadata cache."""
+    merged = dict(KNOWN_COLLATERAL_SYMBOLS) if chain_id == 1 else {}
+    missing = [
+        m.collateral_token
+        for m in snap.markets
+        if m.collateral_token and m.collateral_token.lower() not in merged
+    ]
+    if missing:
+        resolved = fetch_token_symbols(chain_id, missing)
+        if resolved:
+            merged.update(resolved)
+    return merged
 
 
 def _format_sync_time(ts: float | None, pending_text: str) -> str:
@@ -451,9 +690,10 @@ def _format_sync_time(ts: float | None, pending_text: str) -> str:
     return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
 
 
-def format_collateral_label(addr: str) -> str:
-    """Resolve known mainnet collateral address to symbol + short address."""
-    sym = KNOWN_COLLATERAL_SYMBOLS.get(addr.lower())
+def format_collateral_label(addr: str, symbol_map: dict[str, str] | None = None) -> str:
+    """Resolve collateral address to symbol + short address."""
+    lookup = symbol_map if symbol_map is not None else KNOWN_COLLATERAL_SYMBOLS
+    sym = lookup.get(addr.lower())
     short = f"{addr[:6]}...{addr[-4:]}" if len(addr) > 12 else addr
     return f"{sym} ({short})" if sym else short
 
@@ -762,11 +1002,26 @@ active_vault_addr = ""
 st.title(t["title"])
 st.caption(t["caption"])
 
-# -- Sidebar: live mainnet vaults + parameters --
+# -- Sidebar: network + curated vaults + parameters --
 with st.sidebar:
     st.header(t["source_header"])
+
+    selected_chain_id: int = st.selectbox(
+        t["chain_select_label"],
+        options=[c["chain_id"] for c in CHAIN_CONFIGS],
+        format_func=lambda cid: (
+            CHAIN_BY_ID[cid]["label_zh"] if lang == "zh" else CHAIN_BY_ID[cid]["label_en"]
+        ),
+        index=0,
+        help=t["chain_select_help"],
+        key="selected_chain_id",
+    )
+    chain_cfg = CHAIN_BY_ID[selected_chain_id]
+    chain_display_name = chain_cfg["label_zh"] if lang == "zh" else chain_cfg["label_en"]
+    chain_vaults = PRESET_VAULTS_BY_CHAIN[selected_chain_id]
+
     preset_labels: dict[str, dict[str, str]] = {}
-    for v in PRESET_VAULTS:
+    for v in chain_vaults:
         tag = v["tag_zh"] if lang == "zh" else v["tag_en"]
         display = f"{v['name']} · {tag}"
         preset_labels[display] = v
@@ -777,20 +1032,21 @@ with st.sidebar:
         vault_options,
         index=0,
         help=t["vault_select_help"],
+        key=f"vault_select_{selected_chain_id}",
     )
 
     if picked_label == t["vault_custom_option"]:
         active_vault_addr = st.text_input(
             t["vault_addr_label"],
-            value="0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB",
+            value=chain_vaults[0]["address"],
             help=t["vault_addr_help"],
+            key=f"custom_addr_{selected_chain_id}",
         ).strip()
     else:
         selected_preset = preset_labels[picked_label]
         active_vault_addr = selected_preset["address"]
 
     normalized_vault_addr = normalize_vault_address(active_vault_addr)
-    _get_vault_backend()
 
     st.divider()
     st.header(t["params_header"])
@@ -807,10 +1063,18 @@ with st.sidebar:
         t["util_band"], 80, 99, 92, help=t["util_band_help"]
     ) / 100
     gas_gwei = st.slider(
-        t["gas_gwei"], 5, 200, 30, help=t["gas_gwei_help"]
+        t["gas_gwei"],
+        1,
+        200,
+        int(chain_cfg["default_gas_gwei"]),
+        help=t["gas_gwei_help"],
+        key=f"gas_gwei_{selected_chain_id}",
     )
 
-tab_single, tab_compare = st.tabs([t["tab_single"], t["tab_compare"]])
+tab_compare_label = t["tab_compare"].format(
+    chain=chain_display_name, n=len(chain_vaults)
+)
+tab_single, tab_compare = st.tabs([t["tab_single"], tab_compare_label])
 
 # ==================== TAB 1: SINGLE VAULT ANALYSIS ====================
 with tab_single:
@@ -819,28 +1083,29 @@ with tab_single:
         st.stop()
 
     try:
-        record = _load_vault_record(normalized_vault_addr)
-    except CustomFetchRateLimitError:
-        st.warning(t["custom_rate_limited"])
-        st.stop()
+        record = _load_vault_record(normalized_vault_addr, chain_id=selected_chain_id)
     except Exception as e:
         st.error(f"{t['load_error']}: {e}")
         st.stop()
 
     snap = record.snapshot
     apy_meta = record.apy_meta
+    active_symbol_map = _get_symbol_map_for_snapshot(selected_chain_id, snap)
 
     if selected_preset is not None:
         desc = selected_preset["desc_zh"] if lang == "zh" else selected_preset["desc_en"]
         addr = selected_preset["address"]
         synced_str = _format_sync_time(record.fetched_at, t["sync_pending"])
+        morpho_link = chain_cfg["morpho_url"].format(address=addr)
+        explorer_link = chain_cfg["explorer_url"].format(address=addr)
+        explorer_name = chain_cfg["explorer_name"]
         st.info(
-            f"**{t['current_vault_prefix']}：{selected_preset['name']}**（`{selected_preset['asset']}`）"
+            f"**{t['current_vault_prefix']}：{selected_preset['name']}**（`{chain_display_name}` · `{selected_preset['asset']}`）"
             f" — {desc}\n\n"
             f"{t['contract_label']}：`{addr}` · "
             f"{t['vault_synced_at']}：`{synced_str}` · "
-            f"[Morpho 官网页面](https://app.morpho.org/ethereum/vault/{addr}) · "
-            f"[Etherscan](https://etherscan.io/address/{addr})"
+            f"[Morpho]({morpho_link}) · "
+            f"[{explorer_name}]({explorer_link})"
         )
 
     results = run_all_detectors(
@@ -851,7 +1116,7 @@ with tab_single:
         util_band=util_band,
         gas_gwei=gas_gwei,
     )
-    scorecard = compute_vault_scorecard(snap, results, KNOWN_COLLATERAL_SYMBOLS)
+    scorecard = compute_vault_scorecard(snap, results, active_symbol_map)
 
     # -- Scorecard + Hexagon Radar Chart (2 columns; compact info popover icon on radar's right) --
     st.subheader(t["score_header"])
@@ -870,7 +1135,7 @@ with tab_single:
         live_net_apy = apy_meta.get("net_apy")
         if live_apy is not None:
             apy_str = f"{live_apy * 100:.2f}%"
-            if live_net_apy is not None:
+            if live_net_apy is not None and abs(live_net_apy - live_apy) >= 1e-4:
                 apy_str += f" ({live_net_apy * 100:.2f}%)"
         else:
             apy_str = "N/A"
@@ -1004,11 +1269,13 @@ with tab_single:
         for m in sorted(snap.markets, key=lambda x: x.total_supply_assets, reverse=True):
             idle = max(0, m.total_supply_assets - m.total_borrow_assets)
             util_str = "∞" if m.utilization == float("inf") else f"{m.utilization:.1%}"
-            sym = KNOWN_COLLATERAL_SYMBOLS.get(m.collateral_token.lower())
+            sym = active_symbol_map.get(m.collateral_token.lower())
             tier = classify_collateral_tier(sym)
             market_rows.append(
                 {
-                    t["col_collateral"]: format_collateral_label(m.collateral_token),
+                    t["col_collateral"]: format_collateral_label(
+                        m.collateral_token, active_symbol_map
+                    ),
                     t["col_tier"]: tier_labels[tier],
                     t["col_market_id"]: f"{m.market_id[:10]}...{m.market_id[-6:]}"
                     if len(m.market_id) > 18
@@ -1075,24 +1342,36 @@ with tab_single:
                 st.caption(t["raw_evidence"])
                 st.json(r.evidence)
 
-# ==================== TAB 2: 12-VAULT LEADERBOARD ====================
+# ==================== TAB 2: CHAIN VAULT LEADERBOARD ====================
 with tab_compare:
-    st.markdown(t["compare_intro"])
-    run_compare = st.button(t["compare_btn"], type="primary")
+    st.markdown(
+        t["compare_intro"].format(chain=chain_display_name, n=len(chain_vaults))
+    )
+    lb_state_key = f"leaderboard_loaded_{selected_chain_id}"
+    run_compare = st.button(
+        t["compare_btn"].format(chain=chain_display_name, n=len(chain_vaults)),
+        type="primary",
+        key=f"compare_btn_{selected_chain_id}",
+    )
     if run_compare:
-        st.session_state["leaderboard_loaded"] = True
+        st.session_state[lb_state_key] = True
 
-    if st.session_state.get("leaderboard_loaded"):
+    if st.session_state.get(lb_state_key):
         rows: list[dict[str, Any]] = []
-        progress = st.progress(0, text=t["compare_loading"])
-        for idx, v in enumerate(PRESET_VAULTS):
-            progress.progress((idx + 1) / len(PRESET_VAULTS), text=f"{t['compare_loading']} ({v['name']})")
+        loading_txt = t["compare_loading"].format(chain=chain_display_name)
+        progress = st.progress(0, text=loading_txt)
+        for idx, v in enumerate(chain_vaults):
+            progress.progress(
+                (idx + 1) / len(chain_vaults),
+                text=f"{loading_txt} ({v['name']})",
+            )
             try:
                 v_addr = normalize_vault_address(v["address"])
                 assert v_addr is not None
-                v_rec = _load_vault_record(v_addr)
+                v_rec = _load_vault_record(v_addr, chain_id=selected_chain_id)
                 v_snap = v_rec.snapshot
                 v_apy = v_rec.apy_meta
+                v_sym_map = _get_symbol_map_for_snapshot(selected_chain_id, v_snap)
                 v_res = run_all_detectors(
                     v_snap,
                     oracle_drift=oracle_drift,
@@ -1101,7 +1380,7 @@ with tab_compare:
                     util_band=util_band,
                     gas_gwei=gas_gwei,
                 )
-                v_sc = compute_vault_scorecard(v_snap, v_res, KNOWN_COLLATERAL_SYMBOLS)
+                v_sc = compute_vault_scorecard(v_snap, v_res, v_sym_map)
                 apy_pct = round((v_apy.get("apy") or 0.0) * 100, 2)
                 tvl_m = round((v_apy.get("tvl_usd") or 0.0) / 1e6, 2)
                 row: dict[str, Any] = {

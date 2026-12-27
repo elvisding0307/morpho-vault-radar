@@ -1,13 +1,18 @@
-"""Tests for the human-readable reporting + position-fetch robustness.
+"""Tests for human-readable reporting + REST position-fetch robustness.
 
 Covers: humanize_amount formatting, loan symbol/decimals capture in
-_parse_response, the shared _post_graphql retry, the Blue API first-page
-clamp, and the market-wide/coverage wording in the markdown brief.
+_parse_rest_vault_snapshot, shared _get_json retry, REST API limit
+clamp, and market-wide/coverage wording in the markdown brief.
 """
 import httpx
 import pytest
 
-from mvcf.fetch import _API_FIRST_MAX, _parse_response, _post_graphql, fetch_positions
+from mvcf.fetch import (
+    _API_FIRST_MAX,
+    _get_json,
+    _parse_rest_vault_snapshot,
+    fetch_positions,
+)
 from mvcf.report import as_markdown, humanize_amount
 from mvcf.state import BorrowerPosition, MarketState, VaultSnapshot
 
@@ -31,8 +36,8 @@ def _market(mid: str = "0xM1") -> MarketState:
         (5_000_000_000_000_000, 6, "USDC", "5.00B USDC"),
         (1_500_000, 6, "USDC", "1.50 USDC"),
         (123_456, 6, "USDC", "0.12 USDC"),
-        (2_000_000_000_000_000_000, 18, "WETH", "2.00 WETH"),  # 18-dec asset
-        (1234, 0, "X", "1,234 units"),                          # unknown decimals
+        (2_000_000_000_000_000_000, 18, "WETH", "2.00 WETH"),
+        (1234, 0, "X", "1,234 units"),
         (0, 6, "USDC", "0.00 USDC"),
     ],
 )
@@ -40,77 +45,88 @@ def test_humanize_amount(units, decimals, symbol, expected):
     assert humanize_amount(units, decimals, symbol) == expected
 
 
-# --- _parse_response captures the loan asset symbol/decimals ---
+# --- _parse_rest_vault_snapshot captures the loan asset symbol/decimals ---
 
-def test_parse_response_captures_loan_symbol_decimals():
-    payload = {"data": {"vaultByAddress": {"address": "0xV", "state": {
-        "totalAssets": "1000000", "totalSupply": "1000",
-        "allocation": [{"market": {
-            "marketId": "0xM1",
-            "collateralAsset": {"address": "0xc", "symbol": "WBTC", "decimals": 8},
-            "loanAsset": {"address": "0xL", "symbol": "USDC", "decimals": 6},
-            "state": {"supplyAssets": "1000000", "borrowAssets": "500000",
-                      "collateralAssets": "2000000", "price": str(10**36),
-                      "utilization": "0.5"},
-            "lltv": "860000000000000000",
-        }, "supplyAssets": "1000000", "supplyCap": "0"}],
-    }}}}
-    snap = _parse_response(payload, "0xV", 0)
+def test_parse_rest_snapshot_captures_loan_symbol_decimals():
+    snap = _parse_rest_vault_snapshot(
+        vault_address="0xV",
+        vault_meta={
+            "address": "0xV",
+            "last_indexed_block": "999",
+            "asset": {"address": "0xL", "symbol": "USDC", "decimals": 6},
+        },
+        vault_state={"total_assets": "1000000", "total_supply": "1000"},
+        allocations=[("0xM1", 0)],
+        market_configs={
+            "0xm1": {
+                "market_id": "0xM1",
+                "collateral_token": "0xc",
+                "loan_token": "0xL",
+                "oracle_address": "0xO",
+                "lltv_wad": "860000000000000000",
+            }
+        },
+        market_states={
+            "0xm1": {"total_supply_assets": "1000000", "total_borrow_assets": "500000"}
+        },
+        oracle_prices={"0xo": 10**36},
+    )
     assert snap.loan_symbol == "USDC"
     assert snap.loan_decimals == 6
+    assert snap.block == 999
 
 
-# --- _post_graphql retry parity ---
+# --- _get_json retry parity ---
 
-def test_post_graphql_retries_5xx_then_succeeds(monkeypatch):
+def test_get_json_retries_5xx_then_succeeds(monkeypatch):
     calls: list[int] = []
 
-    def post(self, url, json=None):  # noqa: A002
+    def fake_get(self, url, params=None):
         calls.append(1)
         if len(calls) < 3:
-            return httpx.Response(500, json={}, request=httpx.Request("POST", url))
+            return httpx.Response(500, json={}, request=httpx.Request("GET", url))
         return httpx.Response(
-            200, json={"data": {"ok": True}}, request=httpx.Request("POST", url)
+            200, json={"data": {"ok": True}}, request=httpx.Request("GET", url)
         )
 
-    monkeypatch.setattr(httpx.Client, "post", post)
+    monkeypatch.setattr(httpx.Client, "get", fake_get)
     monkeypatch.setattr("mvcf.fetch.time.sleep", lambda _s: None)
     with httpx.Client() as client:
-        data = _post_graphql(client, "query", {})
+        data = _get_json(client, "/v0/chains")
     assert data == {"data": {"ok": True}}
-    assert len(calls) == 3  # two 500s retried, third 200 returned
+    assert len(calls) == 3
 
 
-def test_post_graphql_surfaces_graphql_errors_with_ctx(monkeypatch):
-    def post(self, url, json=None):  # noqa: A002
+def test_get_json_surfaces_errors_with_ctx(monkeypatch):
+    def fake_get(self, url, params=None):
         return httpx.Response(
-            200, json={"errors": [{"message": "bad"}]},
-            request=httpx.Request("POST", url),
+            200,
+            json={"error": "BAD_REQUEST", "message": "bad"},
+            request=httpx.Request("GET", url),
         )
 
-    monkeypatch.setattr(httpx.Client, "post", post)
+    monkeypatch.setattr(httpx.Client, "get", fake_get)
     with httpx.Client() as client, pytest.raises(ValueError, match="for depositors"):
-        _post_graphql(client, "query", {}, ctx="depositors")
+        _get_json(client, "/v0/vaults-v1/1:0xV/positions", ctx="depositors")
 
 
-# --- fetch_positions clamps `first` to the Blue API ceiling ---
+# --- fetch_positions clamps `limit` to the Morpho REST API ceiling ---
 
-def test_fetch_positions_clamps_first_to_api_max(monkeypatch):
-    seen_first: list[int] = []
+def test_fetch_positions_clamps_limit_to_api_max(monkeypatch):
+    seen_limits: list[int] = []
 
-    def post(self, url, json=None):  # noqa: A002
-        seen_first.append(json["variables"]["first"])
-        q = json["query"]
-        key = "vaultPositions" if "vaultPositions" in q else "marketPositions"
+    def fake_get(self, url, params=None):
+        if params and "limit" in params:
+            seen_limits.append(int(params["limit"]))
         return httpx.Response(
-            200, json={"data": {key: {"items": []}}},
-            request=httpx.Request("POST", url),
+            200, json={"data": []},
+            request=httpx.Request("GET", url),
         )
 
-    monkeypatch.setattr(httpx.Client, "post", post)
+    monkeypatch.setattr(httpx.Client, "get", fake_get)
     fetch_positions("0xV", ["0xM1"], top_n_depositors=9999, max_borrowers=9999)
-    assert seen_first  # both queries fired
-    assert all(f <= _API_FIRST_MAX for f in seen_first)
+    assert len(seen_limits) >= 2
+    assert all(lim <= _API_FIRST_MAX for lim in seen_limits)
 
 
 # --- markdown brief: humanized total + market-wide/coverage wording ---
@@ -128,6 +144,6 @@ def test_markdown_humanizes_and_flags_market_wide():
         )],
     )
     md = as_markdown(snap, [])
-    assert "95.34M USDC" in md          # humanized headline
-    assert "market-wide" in md          # borrower-scope clarifier
-    assert "100.0% of" in md            # debt coverage (500k of 500k)
+    assert "95.34M USDC" in md
+    assert "market-wide" in md
+    assert "100.0% of" in md

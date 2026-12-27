@@ -1,8 +1,8 @@
 # morpho-vault-radar
 
-**以太坊主网 Morpho MetaMorpho 金库：底层抵押物穿透、白盒六维风险评分与正六边形雷达监控看板。**
+**多链 Morpho MetaMorpho（V1 & V2）金库：底层抵押物穿透、白盒六维风险评分与正六边形雷达监控看板（支持 Ethereum / Base / Arbitrum One）。**
 
-*Collateral look-through, 6-dimension white-box risk scorecard, hexagon radar chart, and counterfactual stress testing for Ethereum mainnet Morpho MetaMorpho vaults.*
+*Multi-chain collateral look-through, 6-dimension white-box risk scorecard, hexagon radar chart, and counterfactual stress testing for Morpho MetaMorpho (V1 & V2) vaults on Ethereum, Base, and Arbitrum One.*
 
 > **上游项目声明 / Upstream Attribution**  
 > 本项目基于开源项目 [`mkzung/morpho-vault-counterfactuals`](https://github.com/mkzung/morpho-vault-counterfactuals)（作者 Max Gorbuk，[MIT License](LICENSE)）进行二次开发与前端/风控可视化扩展，完整保留了原项目核心反事实检测引擎（`src/mvcf`）与全部单元测试，并保留原 MIT 许可证声明。
@@ -14,13 +14,13 @@
 在原项目 6 大反事实风险检测器基础上，新增了面向日常研究与对比决策的交互式能力：
 
 1. **中英双语前端界面（默认中文）**：全界面汉化，所有压力参数与 DeFi 术语均配通俗解释，支持右上角菜单（`⋮`）一键切换 `中文 / English`。
-2. **预置 12 个以太坊主网代表性 Morpho 金库 + SQLite 静默后台同步**：按金库名称直接切换（涵盖 `Steakhouse`、`Gauntlet Prime / Core / RWA / Frontier`、`Smokehouse`、`Yearn` 等蓝筹、Pendle PT 套娃、链上美股/RWA、USDT/WETH/DAI 金库），同时支持手动输入任意主网金库合约地址；服务端单进程后台守护线程每 5 分钟静默同步至 SQLite（WAL 模式 + gzip 压缩），前端只读查询、用户无法主动触发全站刷新。
-3. **底层抵押市场穿透与风险分层表**：自动解析 50+ 主网常见抵押品符号（如 `wstETH`、`cbBTC`、`XAUt`、`syrupUSDC`、`SPYon`、`QQQon`、`TSLAon`、各类 `PT-*`），按 `T1 蓝筹` / `T2 生息衍生` / `T3 套娃·RWA·未知` 分层展示供给、借出、闲置流动性、利用率与清算线（LLTV）。
+2. **多链预置金库（Ethereum 12 个 + Base 10 个 + Arbitrum One 9 个，兼容 V1 & V2）+ 15 分钟内存 LRU 缓存**：支持侧边栏一键切换 `Ethereum 主网`、`Base` 与 `Arbitrum One`，同时支持手动输入任意链上 MetaMorpho V1/V2 金库合约地址；通过 Morpho 新版 REST API（`/v0`、`/v1`）按需查询，无需数据库，同一金库 15 分钟内共享缓存并采用上限 64 条的 LRU 淘汰机制。
+3. **底层抵押市场穿透与风险分层表**：通过 Morpho REST `/v0/tokens` 自动解析并内存缓存任意链上的底层抵押品符号（如 `wstETH`、`cbBTC`、`PAXG`、`XAUt0`、`syrupUSDG`、`SPYon`、`QQQon`、`PT-*` 等），按 `T1 蓝筹` / `T2 生息衍生` / `T3 套娃·RWA·未知` 分层展示供给、借出、闲置流动性、利用率与清算线（LLTV）。
 4. **白盒六维风险评分（0–100 / A–D 级）与正六边形雷达图**：
    - 六个维度：**抗预言机穿仓（20%）**、**流动性与抗挤兑（20%）**、**底层抵押物品质（20%）**、**抗暴跌清算（15%）**、**借款人安全垫（15%）**、**存户分散度（10%）**；
    - 引入 **一票否决红线封顶**（利用率 > 100% 封顶 40 分；预言机冻结坏账 > 5% 封顶 60 分；大户撤资排期 > 50% 封顶 65 分）；
    - 矢量 SVG 正六边形雷达图 + 醒目的白盒扣分诊断卡片 + 实时 APY（净 APY）拉取展示。
-5. **12 大主网金库一键横向对比榜**：在第二标签页批量拉取并按当前压力参数统一打分，提供「综合安全分 vs 实时 APY」性价比象限散点图。
+5. **按链一键横向对比榜**：在第二标签页按当前压力参数统一打分对比所选网络全部预置金库，提供「综合安全分 vs 实时 APY」性价比象限散点图。
 6. **修复敏感性压力曲线横坐标排序**：改用 Altair 数值坐标轴，确保下跌幅度严格升序（`2% → 50%` / `2% → 25%`）并补全百分比纵轴与 Hover 提示。
 
 ---
@@ -44,11 +44,13 @@ uv pip install --python .venv/bin/python -e ".[dev,streamlit]"
 也可以直接使用命令行工具（CLI）：
 
 ```bash
-# 运行全部离线单元测试（80 项）
+# 运行全部离线单元测试
 .venv/bin/pytest tests/
 
-# 拉取主网 Steakhouse USDC 实时分析报告
-.venv/bin/mvcf analyze --vault 0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB
+# 拉取主网 / Base / Arbitrum 金库实时分析报告（支持 --chain-id）
+.venv/bin/mvcf analyze --vault 0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB --chain-id 1
+.venv/bin/mvcf analyze --vault 0xeE8F4eC5672F09119b96Ab6fB59C27E1b7e44b61 --chain-id 8453
+.venv/bin/mvcf analyze --vault 0x390c1bb01F3F627144a40617e287d4cE3D5aBCfa --chain-id 42161
 ```
 
 ---
@@ -64,12 +66,12 @@ uv pip install --python .venv/bin/python -e ".[dev,streamlit]"
 | `LiquidationLatency` | 在当前 Gas 与 ETH 价格下，有多少小额债务因清算无利可图而滞留？ |
 | `LTVDistributionStress` | 当前有多少借款距离清算线（LLTV）不足 5 个百分点？ |
 
-- **数据来源**：公开只读 Morpho Blue GraphQL API（`https://blue-api.morpho.org/graphql`，当前默认以太坊主网 `chainId = 1`），以及 `data/fixtures/` 离线复现快照。
+- **数据来源**：公开只读 Morpho REST API（`https://api.morpho.org/v0` & `/v1`，支持 Ethereum `1`、Base `8453`、Arbitrum One `42161` 及 Vault V1 / V2），以及 `data/fixtures/` 离线复现快照。
 - **核心模块**：
-  - `src/mvcf/`：上游反事实检测器、Pydantic 领域模型、Morpho GraphQL 抓取与报告导出；
+  - `src/mvcf/`：上游反事实检测器、Pydantic 领域模型、Morpho REST v0/v1 多链抓取与报告导出；
   - `dashboard_scoring.py`：白盒六维评分模型、抵押物风险分层、实时 APY 拉取与 SVG 正六边形雷达图；
-  - `vault_store.py`：SQLite（WAL 模式）快照持久化、历史趋势摘要记录与单进程后台静默同步守护线程；
-  - `streamlit_app.py`：中英双语交互式看板与 12 金库横向对比页。
+  - `vault_cache.py`：15 分钟纯内存 TTL + LRU（上限 64 条）+ 并发合并（Singleflight）金库缓存；
+  - `streamlit_app.py`：中英双语多链交互式看板与按链横向对比页。
 
 ---
 
