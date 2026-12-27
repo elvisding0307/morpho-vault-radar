@@ -27,6 +27,26 @@
 
 ## 快速启动（Quick Start）
 
+### 方式一：纯前端静态版（推荐 · 零后端、零数据库、零服务器状态）
+
+所有 Morpho REST API 请求与 BigInt 反事实风控计算、15 分钟浏览器 LRU 缓存全部在用户浏览器本地完成，可直接托管至任意静态空间（Nginx / Cloudflare Pages / Vercel / GitHub Pages）：
+
+```bash
+cd web
+npm install
+
+# 本地开发预览（http://127.0.0.1:5173）
+npm run dev
+
+# 打包纯静态产物至 web/dist/（gzip 后仅 ~103 KB）并本地预览（http://127.0.0.1:8501）
+npm run build && npm run preview
+
+# 运行前端引擎单元测试
+npm test
+```
+
+### 方式二：Python CLI 与 Streamlit 看板
+
 需要 Python 3.10+（推荐 Python 3.12 + `uv` 或 `pip`），**纯只读分析，无需私钥、无需付费 API Key**：
 
 ```bash
@@ -68,10 +88,9 @@ uv pip install --python .venv/bin/python -e ".[dev,streamlit]"
 
 - **数据来源**：公开只读 Morpho REST API（`https://api.morpho.org/v0` & `/v1`，支持 Ethereum `1`、Base `8453`、Arbitrum One `42161` 及 Vault V1 / V2），以及 `data/fixtures/` 离线复现快照。
 - **核心模块**：
-  - `src/mvcf/`：上游反事实检测器、Pydantic 领域模型、Morpho REST v0/v1 多链抓取与报告导出；
-  - `dashboard_scoring.py`：白盒六维评分模型、抵押物风险分层、实时 APY 拉取与 SVG 正六边形雷达图；
-  - `vault_cache.py`：15 分钟纯内存 TTL + LRU（上限 64 条）+ 并发合并（Singleflight）金库缓存；
-  - `streamlit_app.py`：中英双语多链交互式看板与按链横向对比页。
+  - `web/`：**纯前端 React + TypeScript + Vite 静态应用**（浏览器直连 Morpho REST v0/v1 API、原生 `BigInt` 6 大反事实检测器与六维评分、SVG 正六边形雷达图、压力曲线、横向对比象限图，以及 15 分钟浏览器内 TTL + 64 条 LRU + Singleflight 缓存，**零后端状态**）；
+  - `src/mvcf/`：Python 核心反事实检测器、Pydantic 领域模型、Morpho REST v0/v1 多链抓取与 CLI 报告导出；
+  - `dashboard_scoring.py` / `vault_cache.py` / `streamlit_app.py`：Python Streamlit 版交互看板。
 
 ---
 
